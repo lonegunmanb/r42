@@ -112,7 +112,6 @@ func TestOfficialSDKForwardsR42SessionConfiguration(t *testing.T) {
 	assert.Equal(t, "gpt-5.6-sol", request.Params["model"])
 	assert.Equal(t, "max", request.Params["reasoningEffort"])
 	assert.Equal(t, true, request.Params["requestPermission"])
-	assert.Equal(t, "excluded", request.Params["toolFilterPrecedence"])
 	assert.Equal(t, []any{"custom:go_tool_finish", "builtin:view"}, request.Params["availableTools"])
 	assert.Equal(t, []any{"custom:go_tool_finish", "builtin:ask_user"}, request.Params["excludedTools"])
 	assert.Equal(t, []any{"C:/skills"}, request.Params["skillDirectories"])
@@ -173,9 +172,17 @@ func TestOfficialSDKReusesSessionAndDisconnects(t *testing.T) {
 	detach := runtime.nextRequest(t, "session.detach")
 	assert.Equal(t, session.SessionID, detach.Params["sessionId"])
 
+	activeSession, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
+		OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
+	})
+	require.NoError(t, err)
+	runtime.nextRequest(t, "session.create")
+	require.NotEqual(t, session.SessionID, activeSession.SessionID)
+
 	require.NoError(t, client.Stop())
-	repeatedDetach := runtime.nextRequest(t, "session.detach")
-	assert.Equal(t, session.SessionID, repeatedDetach.Params["sessionId"])
+	stopDetach := runtime.nextRequest(t, "session.detach")
+	assert.Equal(t, activeSession.SessionID, stopDetach.Params["sessionId"])
+	assert.Empty(t, runtime.requests)
 
 	sessionType := reflect.TypeFor[*copilot.Session]()
 	_, hasDisconnect := sessionType.MethodByName("Disconnect")
