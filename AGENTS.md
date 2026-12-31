@@ -23,8 +23,8 @@ agent 在 PR 描述里必须给出一句话证据，例如：
 
 ### 1.2 测试质量基线
 
-- 使用 `stretchr/testify`（`require` 用于前置条件、`assert` 用于多断言）。详见 [.agents/skills/golang-stretchr-testify/SKILL.md](.agents/skills/golang-stretchr-testify/SKILL.md)。
-- 默认 table-driven 写法；并发或长跑用例必须配 `t.Parallel()` 与 `goleak`。详见 [.agents/skills/golang-testing/SKILL.md](.agents/skills/golang-testing/SKILL.md)。
+- 使用 `stretchr/testify`（`require` 用于前置条件、`assert` 用于多断言）。详见 [.agents/skills/r42-testing-and-gatekeeper/SKILL.md](.agents/skills/r42-testing-and-gatekeeper/SKILL.md)。
+- 默认 table-driven 写法；并发或长跑用例必须配 `t.Parallel()` 与 `goleak`，并对有状态边界配套五探针对抗测试。详见 [.agents/skills/r42-testing-and-gatekeeper/SKILL.md](.agents/skills/r42-testing-and-gatekeeper/SKILL.md) 与 [.agents/skills/adversarial-testing/SKILL.md](.agents/skills/adversarial-testing/SKILL.md)。
 - 行为而非实现：测公开 API 的可观察行为，不测私有字段。
 - 不允许把已有失败测试 `t.Skip()` 或注释掉来强行通过。
 - 不允许只写「打印不断言」的伪测试。
@@ -32,7 +32,7 @@ agent 在 PR 描述里必须给出一句话证据，例如：
 
 ### 1.3 必须通过的本地校验
 
-在提交 PR 前 agent 必须按顺序跑通下列命令，并把输出贴到 PR 描述里：
+在提交 PR 前 agent 必须跑通统一跨平台 Gatekeeper `go run ./scripts/check-go-quality.go --full`（日常每步迭代跑增量门禁 `go run ./scripts/check-go-quality.go`；内部涵盖 LF 归一化 `gofmt`、`go vet`、`golangci-lint`、`go test -count=1` + `slowtest` 15s 预算、`deadcode`、`formallock`/`hookspurity` 与按需 TLA+），并把输出贴到 PR 描述里：
 
 ```bash
 go vet ./...
@@ -262,15 +262,17 @@ $ golangci-lint run
 
 ## 4. 其他始终适用的工程纪律
 
-- 配置 / CLI：见 [.agents/skills/golang-cli/SKILL.md](.agents/skills/golang-cli/SKILL.md)、[.agents/skills/golang-spf13-cobra/SKILL.md](.agents/skills/golang-spf13-cobra/SKILL.md)、[.agents/skills/golang-spf13-viper/SKILL.md](.agents/skills/golang-spf13-viper/SKILL.md)。
+- Spec-Driven、架构真源与切片体量门禁：遵循 `.specify/memory/constitution.md`、[docs/architecture-contract.md](docs/architecture-contract.md)、[docs/hcl-contract.md](docs/hcl-contract.md)、[docs/roadmap.md](docs/roadmap.md) 与 `.agents/skills/speckit-*` 工作流，单切片体量受 [.agents/skills/slice-sizing/SKILL.md](.agents/skills/slice-sizing/SKILL.md)（`SWU <= 12`）约束；每个分片设计完成后须经独立子 agent 对抗性审查达成一致再进入下一分片。
+- 代码导航与重构：优先使用 `gopls` CLI 语义分析与渐进式重构，见 [.agents/skills/golang-gopls/SKILL.md](.agents/skills/golang-gopls/SKILL.md)、[.agents/skills/golang-refactoring/SKILL.md](.agents/skills/golang-refactoring/SKILL.md)。
+- 配置 / CLI：见 [.agents/skills/golang-cli/SKILL.md](.agents/skills/golang-cli/SKILL.md)、[.agents/skills/golang-spf13-cobra/SKILL.md](.agents/skills/golang-spf13-cobra/SKILL.md)。
 - 日志 / 错误：使用 `log/slog` + `samber/oops`，见 [.agents/skills/golang-error-handling/SKILL.md](.agents/skills/golang-error-handling/SKILL.md)、[.agents/skills/golang-samber-oops/SKILL.md](.agents/skills/golang-samber-oops/SKILL.md)。
-- 项目布局与命名：见 [.agents/skills/golang-project-layout/SKILL.md](.agents/skills/golang-project-layout/SKILL.md)、[.agents/skills/golang-naming/SKILL.md](.agents/skills/golang-naming/SKILL.md)。
+- 防御性编程：见 [.agents/skills/golang-safety/SKILL.md](.agents/skills/golang-safety/SKILL.md)。
 - 安全：见 [.agents/skills/golang-security/SKILL.md](.agents/skills/golang-security/SKILL.md)。
 - 证据校验 typed tool：比较自然语言证据字符串时，默认先规范化 Unicode 空白，忽略首尾空白、连续空格、换行和 Tab 等纯排版差异；不得借此忽略文字、标点、顺序等实质差异，也不得放宽 ID、URL、枚举或证据状态等结构化字段的精确校验。
 - Researcher / QC 职责边界：schema、必填字段、枚举、ID 唯一性、引用存在性、路径、状态流转、图约束、精确或规范化文本匹配等可由代码确定的机械性检查，**必须**在 researcher session 提交阶段使用的 typed tool（尤其 terminate / finalize tool）中完成。工具应一次返回全部已发现的问题，让 researcher 在结束本阶段前修正；不得把这些检查推迟给 QC，也不得让 QC 用 grep、PowerShell、shell 或临时脚本重复实现第二套 validator。
 - QC 只做语义检查：QC 仅判断代码无法可靠决定的语义问题，例如证据是否真正蕴含结论、推论是否越界、是否混淆相关概念、不同 variant / 时期是否被错误合并，以及不确定性是否表达审慎。QC 必须把 researcher typed tool 已通过的机械校验视为权威结果。
 - 大体积 QC 数据访问：当 QC 需要检查大型 JSON、ledger、快照集合或跨文件关系时，必须为其配置专用的**只读** typed tool，按 ID 或检查对象投影最小必要数据。该工具只负责读取和筛选，不修改候选制品、不输出 QC pass/fail、不复制机械校验逻辑；配置完成后应禁用 QC 的 PowerShell、Bash 和通用 shell 工具，避免任意脚本、上下文浪费和被质检数据被修改。
-- 评审视角清单（实现 agent 自查也建议读）：见 [.agents/skills/code-review-excellence/SKILL.md](.agents/skills/code-review-excellence/SKILL.md)。
+- 测试撰写、对抗探针与 Gatekeeper 调用：见 [.agents/skills/r42-testing-and-gatekeeper/SKILL.md](.agents/skills/r42-testing-and-gatekeeper/SKILL.md)、[.agents/skills/adversarial-testing/SKILL.md](.agents/skills/adversarial-testing/SKILL.md)。
 
 ## 5. 不要做的事
 
@@ -283,7 +285,7 @@ $ golangci-lint run
 - **不要把 reviewer 的 push-back 反应当对抗**。reviewer 接受合理反驳是设计的一部分；你需要用论据说服它而不是机械修复。
 - 不要修改 [`.github/agents/code-reviewer.agent.md`](.github/agents/code-reviewer.agent.md) 来「让评审更宽松」。允许的调整只有 §2.1 + §2.4 + reviewer agent 文件本身这三处由人类授权的更新。
 - 不要把已有失败测试 `t.Skip()` 掉换通过；也不要把测试改成只断言「不 panic」。
-- 直接使用官方上游 `github.com/github/copilot-sdk/go`，不要引入第三方 fork 或 adapter。
+- v2.0.0 统一通过 `nib.harness.v2` 外部插件边界接入 Agent 运行时（默认绑定基于官方 `github.com/github/copilot-sdk/go` 的 Copilot Harness 插件，严禁在 `r42` 核心内置非标准厂商特例或导入 `sofa/{internal,cmd,tools,pkg}`）。
 - 不要在 CI workflow 里用 `paths-ignore` 把本次 diff 影响的路径排除掉以闪过单测门禁；也不要把关键 job 只绑在 `push: main` 上、不走 `pull_request`。
 - **不要重新引入"并行 broadcast / 多个 goroutine 同时召唤 analyst"** —— W3 已经把这条路径完全删除，详见 [docs/matrix-flow.md §1 设计目标 + §4 为什么不并行](docs/matrix-flow.md)。
 - **不要把 `forecaster_final_predictor` 当成 analyst 放进 analyst 队列**；它由矩阵在 `analyst_phase.completed` 时（或 deadline 兜底时）显式召唤，走 `roleForcedPredictor` 路径。

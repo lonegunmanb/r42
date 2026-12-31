@@ -43,6 +43,20 @@ linters:
       - linters:
           - staticcheck
         text: '^SA1019:.*github\.com/aws/aws-sdk-go/'
+      # Cross-version parity between CI (golangci-lint v2.12.2 / Go 1.26) and
+      # local Go 1.27+ toolchains (golangci-lint v2.16.0):
+      - path: '^(cmd|internal)/'
+        linters:
+          - modernize
+        text: '^errorsastype:'
+      - path: '^(cmd|internal)/.*_test\.go$'
+        linters:
+          - nolintlint
+        text: '(t\.Chdir|working directory).*is unused for linter "paralleltest"'
+      - path: '^internal/(cli/runtime_internal_test|debuglog/recorder_test)\.go$'
+        linters:
+          - errcheck
+        text: 'Error return value is not checked'
 
 formatters:
   enable:

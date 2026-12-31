@@ -1,0 +1,8 @@
+# Explicit deadcode allowlist for `deadcode -test -json ./...`.
+#
+# scripts/check-go-quality.go fails when:
+#   * an unreachable function is observed that is not listed below, or
+#   * an entry below no longer matches any observed unreachable function.
+#
+# Format: <file> <FuncOrMethod> # <mandatory reason>
+internal/evidence/artifact.go ArtifactEvidenceAccess.ReadPage # pre-existing v1.0.0 evidence pagination helper retained for upcoming projection tool parity

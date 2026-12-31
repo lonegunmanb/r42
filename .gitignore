@@ -2,6 +2,8 @@
 /coverage.out
 /coverage.html
 /.r42/
+/.cache/
+/tools/tla/tla2tools.jar
 *.exe
 *.test
 *.r42vars
