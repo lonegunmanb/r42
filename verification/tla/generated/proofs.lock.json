@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "tla2tools_sha256": "d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5",
+  "models": {
+    "Config": {
+      "kind": "single",
+      "actors": [
+        "ConfigActor"
+      ],
+      "source_specs": [
+        "contracts/actors/config_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Config.tla",
+      "cfg_file": "verification/tla/generated/Config.cfg",
+      "artifact_sha256": "33efed2364dce47cf2cce582eb2d605892d5eabb4dd35cc1472ccda79949227b",
+      "distinct_states": 1602
+    },
+    "EventJournal": {
+      "kind": "single",
+      "actors": [
+        "EventJournalActor"
+      ],
+      "source_specs": [
+        "contracts/actors/event_journal_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/EventJournal.tla",
+      "cfg_file": "verification/tla/generated/EventJournal.cfg",
+      "artifact_sha256": "6c5004c98ac24b08feabfcaf90a8e5a72dd07aafb35fc7b0f2a0830760a7536c",
+      "distinct_states": 45
+    },
+    "Operator": {
+      "kind": "single",
+      "actors": [
+        "OperatorActor"
+      ],
+      "source_specs": [
+        "contracts/actors/operator_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Operator.tla",
+      "cfg_file": "verification/tla/generated/Operator.cfg",
+      "artifact_sha256": "aefe6cf21bfa8239ba2f06f8d945a7be89488c27e43b36d5c477a88abbac42b0",
+      "distinct_states": 19597
+    },
+    "OperatorRunGlobal": {
+      "kind": "single",
+      "actors": [
+        "OperatorRunGlobalActor"
+      ],
+      "source_specs": [
+        "contracts/actors/operator_run_global_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/OperatorRunGlobal.tla",
+      "cfg_file": "verification/tla/generated/OperatorRunGlobal.cfg",
+      "artifact_sha256": "69ab8fa7af243788e1acd923778f891f7c50357d9054eab94e0c553cc44b303d",
+      "distinct_states": 50040
+    },
+    "ResearchPhaseGate": {
+      "kind": "single",
+      "actors": [
+        "ResearchPhaseGateActor"
+      ],
+      "source_specs": [
+        "contracts/actors/research_phase_gate_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/ResearchPhaseGate.tla",
+      "cfg_file": "verification/tla/generated/ResearchPhaseGate.cfg",
+      "artifact_sha256": "e4a1777b86c5a3a70b2d0068c890cc87236438b3ba04eab788c5337f59773607",
+      "distinct_states": 1418
+    },
+    "Run": {
+      "kind": "single",
+      "actors": [
+        "RunActor"
+      ],
+      "source_specs": [
+        "contracts/actors/run_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Run.tla",
+      "cfg_file": "verification/tla/generated/Run.cfg",
+      "artifact_sha256": "b700e08732aa987047220a91120e947b217f266550f325f1af51b0a087441e4a",
+      "distinct_states": 1177
+    },
+    "RunTaskCluster": {
+      "kind": "compose",
+      "actors": [
+        "Controller",
+        "TaskActor"
+      ],
+      "source_specs": [
+        "contracts/actors/nib_task_participant.go",
+        "contracts/actors/run_controller_participant.go",
+        "contracts/actors/run_task_compose.go"
+      ],
+      "tla_file": "verification/tla/generated/RunTaskCluster.tla",
+      "cfg_file": "verification/tla/generated/RunTaskCluster.cfg",
+      "artifact_sha256": "b2d6adf0cb8e8f146bd0a386d39de9409a1c6c05647cda95c81d9a95b8c9250f",
+      "distinct_states": 13970
+    }
+  }
+}
