@@ -221,6 +221,56 @@ func TestPublisherObserveDoesNotBlockWhenWriterStalled(t *testing.T) {
 	harness.publisher.Close()
 }
 
+func TestPublisherWarningSinkDoesNotBlockObserve(t *testing.T) {
+	t.Parallel()
+
+	warningEntered := make(chan struct{}, 1)
+	releaseWarning := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWarning) }) }
+	var warningsMu sync.Mutex
+	var warnings []string
+	encoder, err := progress.NewEncoder(
+		&failingWriter{err: errors.New("stdout closed")}, progress.SchemaMajor1,
+	)
+	require.NoError(t, err)
+	projector := progress.NewProjector(buildProjectorPlan(t, testRunDirectory(t, "run-warning")))
+	publisher := progress.NewPublisher(encoder, projector, "run-warning", progress.WithWarning(func(message string) {
+		warningEntered <- struct{}{}
+		<-releaseWarning
+		warningsMu.Lock()
+		warnings = append(warnings, message)
+		warningsMu.Unlock()
+	}))
+	t.Cleanup(func() {
+		release()
+		publisher.Close()
+	})
+	publisher.Start()
+	<-warningEntered
+
+	observed := make(chan struct{})
+	go func() {
+		publisher.Observe(debuglog.Event{
+			Kind: debuglog.EventLifecycle, Action: "block.apply", Status: debuglog.StatusStarted,
+			BlockAddress: "research.static.frame", BlockType: "research",
+		})
+		close(observed)
+	}()
+	select {
+	case <-observed:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Observe blocked while the warning sink was running")
+	}
+
+	release()
+	publisher.Close()
+	warningsMu.Lock()
+	defer warningsMu.Unlock()
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "JSONL progress publication stopped:")
+}
+
 func TestPublisherCoalescesNodeUpsertsPerAddressUnderPressure(t *testing.T) {
 	t.Parallel()
 

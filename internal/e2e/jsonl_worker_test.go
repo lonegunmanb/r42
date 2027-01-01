@@ -110,10 +110,11 @@ func TestJSONLWorkerSubprocessCancellationUsesTerminalAndExitStatus(t *testing.T
 func TestJSONLWorkerSubprocessClosedStdoutLeavesApplySuccessful(t *testing.T) {
 	t.Parallel()
 
-	worker := startJSONLWorker(t, "success")
-	reader := worker.negotiate(t)
+	worker := startJSONLWorker(t, "closed_stdout")
+	reader := worker.negotiateKeepingInputOpen(t)
+	worker.readUntil(t, reader, "node_upsert")
 	require.NoError(t, worker.stdout.Close())
-	_ = reader
+	require.NoError(t, worker.stdin.Close())
 	err := worker.command.Wait()
 
 	require.NoError(t, err, worker.stderr.String())
@@ -139,7 +140,7 @@ func TestJSONLWorkerProcess(t *testing.T) {
 		return
 	}
 	scenario := workerScenario(os.Args)
-	runtime, err := newJSONLWorkerRuntime(scenario)
+	runtime, err := newJSONLWorkerRuntime(scenario, os.Stdin)
 	require.NoError(t, err)
 	ctx := context.Background()
 	stop := func() {}
@@ -192,12 +193,24 @@ func startJSONLWorker(t *testing.T, scenario string) *jsonlWorkerProcess {
 
 func (w *jsonlWorkerProcess) negotiate(t *testing.T) *bufio.Reader {
 	t.Helper()
+	return w.negotiateWithInput(t, true)
+}
+
+func (w *jsonlWorkerProcess) negotiateKeepingInputOpen(t *testing.T) *bufio.Reader {
+	t.Helper()
+	return w.negotiateWithInput(t, false)
+}
+
+func (w *jsonlWorkerProcess) negotiateWithInput(t *testing.T, closeInput bool) *bufio.Reader {
+	t.Helper()
 	reader := bufio.NewReader(w.stdout)
 	hello := w.readFrame(t, reader)
 	require.Equal(t, "hello", hello["type"])
 	_, err := io.WriteString(w.stdin, `{"type":"select","handshake_version":1,"schema_version":1}`+"\n")
 	require.NoError(t, err)
-	require.NoError(t, w.stdin.Close())
+	if closeInput {
+		require.NoError(t, w.stdin.Close())
+	}
 	ready := w.readFrame(t, reader)
 	require.Equal(t, "ready", ready["type"])
 	return reader
@@ -326,9 +339,10 @@ func (v *workerView) outcome(exitCode int, workerCanceled bool) string {
 type jsonlWorkerRuntime struct {
 	planned  *plan.Plan
 	scenario string
+	input    io.Reader
 }
 
-func newJSONLWorkerRuntime(scenario string) (*jsonlWorkerRuntime, error) {
+func newJSONLWorkerRuntime(scenario string, input io.Reader) (*jsonlWorkerRuntime, error) {
 	directory, err := os.MkdirTemp("", "r42-jsonl-worker-")
 	if err != nil {
 		return nil, err
@@ -340,7 +354,7 @@ func newJSONLWorkerRuntime(scenario string) (*jsonlWorkerRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &jsonlWorkerRuntime{planned: planned, scenario: scenario}, nil
+	return &jsonlWorkerRuntime{planned: planned, scenario: scenario, input: input}, nil
 }
 
 func (r *jsonlWorkerRuntime) OpenProject(string) (string, string, error) {
@@ -357,7 +371,7 @@ func (r *jsonlWorkerRuntime) ConfigFromPlan(_ *plan.Plan, options executor.Resea
 
 func (r *jsonlWorkerRuntime) config(options executor.ResearchConfigOptions) (*executor.ResearchConfig, error) {
 	options.Apply = func(*plan.Plan) (map[string]cty.Value, []error, error) {
-		if err := emitWorkerEvents(options.Context, r.scenario); err != nil {
+		if err := emitWorkerEvents(options.Context, r.scenario, r.input); err != nil {
 			return nil, nil, err
 		}
 		if r.scenario == "canceled" {
@@ -373,11 +387,16 @@ func (*jsonlWorkerRuntime) SaveProjectOutputs(string, string, map[string]cty.Val
 
 func (*jsonlWorkerRuntime) ReadProjectOutputs(string) ([]byte, error) { return nil, nil }
 
-func emitWorkerEvents(ctx context.Context, scenario string) error {
+func emitWorkerEvents(ctx context.Context, scenario string, input io.Reader) error {
 	if err := debuglog.Lifecycle(ctx, "block.apply", debuglog.StatusStarted, debuglog.Event{
 		BlockAddress: "research.static.collect", BlockType: "research",
 	}); err != nil {
 		return err
+	}
+	if scenario == "closed_stdout" {
+		if _, err := io.Copy(io.Discard, input); err != nil {
+			return err
+		}
 	}
 	count, content := 205, "static progress"
 	if scenario == "flood" {
