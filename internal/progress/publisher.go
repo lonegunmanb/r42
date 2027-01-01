@@ -331,11 +331,15 @@ func (p *Publisher) emit(record Record) {
 	if err == nil {
 		return
 	}
+	message := ""
 	p.mu.Lock()
 	p.stopped = true
 	if !p.warned {
 		p.warned = true
-		p.warn("JSONL progress publication stopped: " + err.Error())
+		message = "JSONL progress publication stopped: " + err.Error()
 	}
 	p.mu.Unlock()
+	if message != "" {
+		p.warn(message)
+	}
 }
