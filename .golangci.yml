@@ -10,6 +10,7 @@ linters:
     - asciicheck
     - bidichk
     - copyloopvar
+    - depguard
     - durationcheck
     - errcheck
     - errorlint
@@ -31,6 +32,22 @@ linters:
     - unused
     - usetesting
   settings:
+    depguard:
+      rules:
+        no_cgo:
+          deny:
+            - pkg: C
+              desc: "CGo is forbidden in r42; keep all production and test Go code pure Go"
+        no_sofa_non_nib:
+          deny:
+            - pkg: github.com/lonegunmanb/sofa/internal
+              desc: "r42 must not import sofa/internal; import github.com/lonegunmanb/sofa/nib/... only"
+            - pkg: github.com/lonegunmanb/sofa/cmd
+              desc: "r42 must not import sofa/cmd; import github.com/lonegunmanb/sofa/nib/... only"
+            - pkg: github.com/lonegunmanb/sofa/tools
+              desc: "r42 must not import sofa/tools; import github.com/lonegunmanb/sofa/nib/... only"
+            - pkg: github.com/lonegunmanb/sofa/pkg
+              desc: "r42 must not import sofa/pkg; import github.com/lonegunmanb/sofa/nib/... only"
     modernize:
       disable:
         - newexpr
@@ -43,12 +60,17 @@ linters:
       - linters:
           - staticcheck
         text: '^SA1019:.*github\.com/aws/aws-sdk-go/'
-      # Cross-version parity between CI (golangci-lint v2.12.2 / Go 1.26) and
-      # local Go 1.27+ toolchains (golangci-lint v2.16.0):
+      # v1.0.0 存量基线豁免说明 (v1.0.0 legacy baseline exemptions): retained only so
+      # pre-existing v1.0.0 code stays clean under Go 1.27.3 / golangci-lint v2.16.0;
+      # new code must not rely on these exemptions.
       - path: '^(cmd|internal)/'
         linters:
           - modernize
         text: '^errorsastype:'
+      - path: '^internal/executor/(executor_test|research_config)\.go$'
+        linters:
+          - modernize
+        text: '^embedlit:'
       - path: '^(cmd|internal)/.*_test\.go$'
         linters:
           - nolintlint
