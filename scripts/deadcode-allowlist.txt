@@ -75,3 +75,33 @@ contracts/actors/research_phase_gate_spec.go OnCancel # specgen action handler c
 internal/actor/run/domain/control.go Pause # domain alias retained for future RunActor control-plane callers
 internal/actor/run/domain/control.go Resume # domain alias retained for future RunActor control-plane callers
 internal/actor/run/domain/dag.go ReadyNodes # DAG readiness projection retained for RunActor scheduler callers
+contracts/actors/operator_run_global_spec.go OnOperatorAdmitRun # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnRunStartDispatch # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnGlobalPause # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnGlobalEStop # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnGlobalResume # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnRunFinishTerminal # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnCrashRestart # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnDeliverOpToRunCmdR1 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnDeliverOpToRunCmdR2 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnReplayPriorCmdR1 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnRunSettlePausedR1 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnRunSettlePausedR2 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnDrainRunToOpOutboxR1 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnDrainRunToOpOutboxR2 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnDrainPriorOutboxR1 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnReconcileRedriveR1 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnReconcileRedriveR2 # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go OnStutter # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go Inv_NoAdmissionUnderGlobalLock # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go Inv_StaleReplayCannotRegressEpoch # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go Inv_TerminalImmutableAcrossGlobalControl # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go Inv_IndexRevMonotonic # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/operator_run_global_spec.go Inv_EStopSupersedesQueuedResume # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go ComposeRunAndNibTask # compose topology anchor consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go RunControllerBindings.SubmitTask # compose wiring anchor consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go RunControllerBindings.AckTerminal # compose wiring anchor consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go RunControllerBindings.CancelTask # compose wiring anchor consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go NibTaskBindings.OnSubmitTask # compose wiring anchor consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go NibTaskBindings.OnAckTerminal # compose wiring anchor consumed at code-generation time, not runtime reachable
+contracts/actors/run_task_compose.go NibTaskBindings.OnCancelTask # compose wiring anchor consumed at code-generation time, not runtime reachable

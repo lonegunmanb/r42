@@ -41,6 +41,19 @@
       "artifact_sha256": "aefe6cf21bfa8239ba2f06f8d945a7be89488c27e43b36d5c477a88abbac42b0",
       "distinct_states": 19597
     },
+    "OperatorRunGlobal": {
+      "kind": "single",
+      "actors": [
+        "OperatorRunGlobalActor"
+      ],
+      "source_specs": [
+        "contracts/actors/operator_run_global_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/OperatorRunGlobal.tla",
+      "cfg_file": "verification/tla/generated/OperatorRunGlobal.cfg",
+      "artifact_sha256": "69ab8fa7af243788e1acd923778f891f7c50357d9054eab94e0c553cc44b303d",
+      "distinct_states": 50040
+    },
     "ResearchPhaseGate": {
       "kind": "single",
       "actors": [
@@ -66,6 +79,22 @@
       "cfg_file": "verification/tla/generated/Run.cfg",
       "artifact_sha256": "b700e08732aa987047220a91120e947b217f266550f325f1af51b0a087441e4a",
       "distinct_states": 1177
+    },
+    "RunTaskCluster": {
+      "kind": "compose",
+      "actors": [
+        "Controller",
+        "TaskActor"
+      ],
+      "source_specs": [
+        "contracts/actors/nib_task_participant.go",
+        "contracts/actors/run_controller_participant.go",
+        "contracts/actors/run_task_compose.go"
+      ],
+      "tla_file": "verification/tla/generated/RunTaskCluster.tla",
+      "cfg_file": "verification/tla/generated/RunTaskCluster.cfg",
+      "artifact_sha256": "b2d6adf0cb8e8f146bd0a386d39de9409a1c6c05647cda95c81d9a95b8c9250f",
+      "distinct_states": 13970
     }
   }
 }
