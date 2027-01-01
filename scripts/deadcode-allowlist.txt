@@ -6,3 +6,16 @@
 #
 # Format: <file> <FuncOrMethod> # <mandatory reason>
 internal/evidence/artifact.go ArtifactEvidenceAccess.ReadPage # pre-existing v1.0.0 evidence pagination helper retained for upcoming projection tool parity
+contracts/actors/research_phase_gate_spec.go OnStart # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnRegisterEvidence # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnAcceptCollectionCheckpoint # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnCompleteCollection # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnSubmitCollectionQC # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnCompleteResearch # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnSubmitFinalQC # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnSubmitTriage # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnRequestDecision # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnResumeFromDecision # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnRequestPause # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnResumeFromPause # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/research_phase_gate_spec.go OnCancel # specgen action handler consumed at code-generation time, not runtime reachable

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "tla2tools_sha256": "d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5",
+  "models": {
+    "ResearchPhaseGate": {
+      "kind": "single",
+      "actors": [
+        "ResearchPhaseGateActor"
+      ],
+      "source_specs": [
+        "contracts/actors/research_phase_gate_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/ResearchPhaseGate.tla",
+      "cfg_file": "verification/tla/generated/ResearchPhaseGate.cfg",
+      "artifact_sha256": "e4a1777b86c5a3a70b2d0068c890cc87236438b3ba04eab788c5337f59773607",
+      "distinct_states": 1418
+    }
+  }
+}
