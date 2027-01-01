@@ -2,6 +2,7 @@
 # Every exception must include a non-empty inline reason after '#'.
 internal/cli TestQuoteHydrationSchemaContractCoversExamplesAndBuiltins # pre-existing v1.0.0 contract test compiling inline go_tool binaries across all examples
 docs/examples/morning TestMorningEvidenceFinalIDCanBeUsedByPacket # pre-existing v1.0.0 example test chaining two inline go_tool subprocess compilations on Windows
+docs/examples/morning TestMorningConfigurationPlansWithNativeMCP # pre-existing v1.0.0 example test compiling inline go_tool subprocess under full-suite -race load
 docs/examples/morning TestSubmitMorningNewsDigestAcceptsFetchedNews # pre-existing v1.0.0 example test compiling inline go_tool subprocess under full-suite load on Windows
 docs/examples/morning TestSubmitMorningNewsDigestRequiresFetchedURLSources # pre-existing v1.0.0 example test compiling inline go_tool subprocess under full-suite load on Windows
 docs/examples/morning TestSubmitBreakfastReviewRejectsUnknownEvidenceAndMissingCounterpoint # pre-existing v1.0.0 example test compiling inline go_tool subprocess under full-suite load on Windows
