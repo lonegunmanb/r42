@@ -32,6 +32,23 @@ contracts/actors/operator_spec.go Inv_IntentEpochBoundedByGlobal # specgen TLA i
 contracts/actors/operator_spec.go Inv_TerminalRunNeverTargeted # specgen TLA invariant consumed at code-generation time, not runtime reachable
 contracts/actors/operator_spec.go Inv_TerminalOutcomeImmutable # specgen TLA invariant consumed at code-generation time, not runtime reachable
 contracts/actors/operator_spec.go Inv_ActiveRunHasPositiveRev # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnDispatchNode # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnTaskTerminal # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnAckNodeTerminal # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnPauseRun # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnSettlePause # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnResumeRun # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnRerunNode # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnFinishRun # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnGetRunState # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go OnInitRun # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go Inv_TerminalRunImmutable # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go Inv_TerminalRunNoPendingAck # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go Inv_AckPendingOnlyOnTerminalNode # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go Inv_NoStaleCallbackAccepted # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go Inv_NoIllegalDispatch # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/run_spec.go initUpstream # specgen Go-only helper stub consumed during generation, not runtime reachable
+contracts/actors/run_spec.go cascadeRerun # specgen Go-only helper stub consumed during generation, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnStart # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnRegisterEvidence # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnAcceptCollectionCheckpoint # specgen action handler consumed at code-generation time, not runtime reachable
@@ -45,3 +62,6 @@ contracts/actors/research_phase_gate_spec.go OnResumeFromDecision # specgen acti
 contracts/actors/research_phase_gate_spec.go OnRequestPause # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnResumeFromPause # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnCancel # specgen action handler consumed at code-generation time, not runtime reachable
+internal/actor/run/domain/control.go Pause # domain alias retained for future RunActor control-plane callers
+internal/actor/run/domain/control.go Resume # domain alias retained for future RunActor control-plane callers
+internal/actor/run/domain/dag.go ReadyNodes # DAG readiness projection retained for RunActor scheduler callers

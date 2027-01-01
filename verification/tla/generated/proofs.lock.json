@@ -40,6 +40,19 @@
       "cfg_file": "verification/tla/generated/ResearchPhaseGate.cfg",
       "artifact_sha256": "e4a1777b86c5a3a70b2d0068c890cc87236438b3ba04eab788c5337f59773607",
       "distinct_states": 1418
+    },
+    "Run": {
+      "kind": "single",
+      "actors": [
+        "RunActor"
+      ],
+      "source_specs": [
+        "contracts/actors/run_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Run.tla",
+      "cfg_file": "verification/tla/generated/Run.cfg",
+      "artifact_sha256": "b700e08732aa987047220a91120e947b217f266550f325f1af51b0a087441e4a",
+      "distinct_states": 1177
     }
   }
 }
