@@ -32,6 +32,16 @@ contracts/actors/operator_spec.go Inv_IntentEpochBoundedByGlobal # specgen TLA i
 contracts/actors/operator_spec.go Inv_TerminalRunNeverTargeted # specgen TLA invariant consumed at code-generation time, not runtime reachable
 contracts/actors/operator_spec.go Inv_TerminalOutcomeImmutable # specgen TLA invariant consumed at code-generation time, not runtime reachable
 contracts/actors/operator_spec.go Inv_ActiveRunHasPositiveRev # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go OnInitJournal # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go OnAppendEvent # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go OnPruneExpired # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go OnBumpEpoch # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go OnQueryEvents # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go Inv_RetainedBoundedByRingCap # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go Inv_OldestNeverExceedsNext # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go Inv_RetainedEmptyIffZeroOldest # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go Inv_RetainedNeverExceedsNext # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/event_journal_spec.go Inv_EpochRequiresPositiveCap # specgen TLA invariant consumed at code-generation time, not runtime reachable
 contracts/actors/run_spec.go OnDispatchNode # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/run_spec.go OnTaskTerminal # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/run_spec.go OnAckNodeTerminal # specgen action handler consumed at code-generation time, not runtime reachable

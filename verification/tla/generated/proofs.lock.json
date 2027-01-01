@@ -15,6 +15,19 @@
       "artifact_sha256": "33efed2364dce47cf2cce582eb2d605892d5eabb4dd35cc1472ccda79949227b",
       "distinct_states": 1602
     },
+    "EventJournal": {
+      "kind": "single",
+      "actors": [
+        "EventJournalActor"
+      ],
+      "source_specs": [
+        "contracts/actors/event_journal_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/EventJournal.tla",
+      "cfg_file": "verification/tla/generated/EventJournal.cfg",
+      "artifact_sha256": "6c5004c98ac24b08feabfcaf90a8e5a72dd07aafb35fc7b0f2a0830760a7536c",
+      "distinct_states": 45
+    },
     "Operator": {
       "kind": "single",
       "actors": [
