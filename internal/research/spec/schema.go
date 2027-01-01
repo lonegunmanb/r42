@@ -1018,7 +1018,7 @@ func staticOptionalRef(block *golden.HclBlock, attribute string, value cty.Value
 		return r42config.OptionalRef{State: r42config.RefExplicitNull}
 	}
 	if address, _, ok := referenceIdentity(value); ok {
-		return r42config.OptionalRef{State: r42config.RefAddress, Address: address}
+		return r42config.OptionalRef{State: r42config.RefAddress, Address: address, Scope: referenceScope(value)}
 	}
 	return r42config.OptionalRef{State: r42config.RefUnset}
 }

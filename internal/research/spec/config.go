@@ -1158,6 +1158,18 @@ func referenceIdentity(value cty.Value) (string, string, bool) {
 	return fields["address"], fields["kind"], true
 }
 
+func referenceScope(value cty.Value) string {
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() || !unmarked.Type().HasAttribute("scope") {
+		return ""
+	}
+	field := unmarked.GetAttr("scope")
+	if !field.IsKnown() || field.IsNull() || !field.Type().Equals(cty.String) {
+		return ""
+	}
+	return field.AsString()
+}
+
 func hasNamedPrefix(value, prefix string) bool {
 	return strings.HasPrefix(value, prefix) && len(value) > len(prefix)
 }

@@ -18,12 +18,15 @@ import (
 	r42concurrency "github.com/lonegunmanb/r42/internal/concurrency"
 	"github.com/lonegunmanb/r42/internal/config"
 	"github.com/lonegunmanb/r42/internal/debuglog"
+	"github.com/lonegunmanb/r42/internal/harness"
 	modulecache "github.com/lonegunmanb/r42/internal/module"
 	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	internalplan "github.com/lonegunmanb/r42/internal/plan"
+	"github.com/lonegunmanb/r42/internal/provider"
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
 	"github.com/lonegunmanb/r42/internal/run"
 	s3spec "github.com/lonegunmanb/r42/internal/s3/spec"
+	"github.com/lonegunmanb/r42/internal/sandbox"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -186,6 +189,7 @@ func newSourceResearchConfig(
 		childVariableDirectory: childVariableDirectory,
 		stack:                  append(slices.Clone(stack), directory),
 		sensitiveVariables:     sensitiveVariableNames(variables, inheritedSensitive),
+		root:                   root,
 		source:                 true,
 		parallelism:            r42concurrency.DefaultGlobalParallelism,
 		applyPlan:              options.Apply,
@@ -219,6 +223,12 @@ func (c *ResearchConfig) EvalContext() *hcl.EvalContext {
 			context.Variables[kind] = value.GetAttr("")
 		}
 	}
+	scope := c.ModuleScope()
+	for _, kind := range []string{"model_provider", "harness", "sandbox"} {
+		if value, exists := context.Variables[kind]; exists {
+			context.Variables[kind] = scopeReferenceNamespace(value, scope)
+		}
+	}
 	if activeRun := c.Run(); activeRun != nil {
 		maps.Copy(context.Functions, config.RunFunctions(activeRun.Directory()))
 	}
@@ -237,6 +247,40 @@ func (c *ResearchConfig) EvalContext() *hcl.EvalContext {
 		context.Variables["var"] = cty.ObjectVal(values)
 	}
 	return context
+}
+
+// ModuleScope identifies the module that owns this planning configuration so
+// references keep their declaring module identity across module inputs.
+func (c *ResearchConfig) ModuleScope() string {
+	if c.root {
+		return config.RootModuleScope
+	}
+	if c.addressPrefix == "" {
+		return "local"
+	}
+	return c.addressPrefix
+}
+
+func scopeReferenceNamespace(value cty.Value, scope string) cty.Value {
+	if scope == "" || value == cty.NilVal || value.IsNull() || !value.IsKnown() || !value.Type().IsObjectType() {
+		return value
+	}
+	unmarkedNamespace, _ := value.UnmarkDeep()
+	entries := unmarkedNamespace.AsValueMap()
+	for name, entry := range entries {
+		if entry == cty.NilVal || entry.IsNull() || !entry.IsKnown() || !entry.Type().IsObjectType() {
+			continue
+		}
+		unmarkedEntry, marks := entry.UnmarkDeepWithPaths()
+		fields := unmarkedEntry.AsValueMap()
+		fields["scope"] = cty.StringVal(scope)
+		scoped := cty.ObjectVal(fields)
+		if len(marks) > 0 {
+			scoped = scoped.MarkWithPaths(marks)
+		}
+		entries[name] = scoped
+	}
+	return cty.ObjectVal(entries)
 }
 
 func (c *ResearchConfig) PlanChildModule(
@@ -402,6 +446,20 @@ func (c *ResearchConfig) savedPlan(planned modulespec.Plan) (*internalplan.Plan,
 		}
 	}
 	toolRegistry := modulespec.BuildToolRegistry(c, planned.Modules)
+	var resolver *postPlanResolver
+	if c.root {
+		resolver = newPostPlanResolver(c)
+		for name, module := range planned.Modules {
+			if module.Saved == nil {
+				continue
+			}
+			resolved, err := resolver.resolveModulePlan(module)
+			if err != nil {
+				return nil, fmt.Errorf("resolve module %s: %w", name, err)
+			}
+			planned.Modules[name] = resolved
+		}
+	}
 	nodes := make([]internalplan.NodeSpec, 0, len(executable))
 	for _, block := range golden.Blocks[*researchspec.ResearchBlock](c) {
 		snapshot, err := modulespec.EncodeResearchPlan(block, c, toolRegistry)
@@ -445,6 +503,17 @@ func (c *ResearchConfig) savedPlan(planned modulespec.Plan) (*internalplan.Plan,
 			Origin: modulespec.BlockOrigin(block.HclBlock()),
 		})
 	}
+	if resolver != nil {
+		for index := range nodes {
+			node := &nodes[index]
+			if node.Kind != "research" {
+				continue
+			}
+			if err := resolver.resolveNode(node); err != nil {
+				return nil, fmt.Errorf("resolve %s: %w", node.Address, err)
+			}
+		}
+	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Address < nodes[j].Address })
 	for index := range nodes {
 		sort.Strings(nodes[index].Dependencies)
@@ -470,6 +539,143 @@ func (c *ResearchConfig) savedPlan(planned modulespec.Plan) (*internalplan.Plan,
 		return nil, fmt.Errorf("build saved plan: %w", err)
 	}
 	return result, nil
+}
+
+type postPlanResolver struct {
+	catalog            config.RootDefaultsCatalog
+	providers          map[string]*provider.Config
+	sandboxes          map[string]sandbox.Spec
+	harnesses          map[string]harness.Spec
+	sensitiveHarnesses map[string]bool
+}
+
+func newPostPlanResolver(c *ResearchConfig) *postPlanResolver {
+	harnessAddrs := make([]string, 0)
+	for _, block := range golden.Blocks[*harness.HarnessBlock](c) {
+		harnessAddrs = append(harnessAddrs, block.Address())
+	}
+	sandboxAddrs := make([]string, 0)
+	for _, block := range golden.Blocks[*sandbox.SandboxBlock](c) {
+		sandboxAddrs = append(sandboxAddrs, block.Address())
+	}
+	providerAddrs := make([]string, 0)
+	providers := make(map[string]*provider.Config)
+	for _, block := range golden.Blocks[*provider.ModelProviderBlock](c) {
+		providerAddrs = append(providerAddrs, block.Address())
+		providerConfig := block.ProviderConfig()
+		providers[block.Address()] = &providerConfig
+	}
+	sort.Strings(harnessAddrs)
+	sort.Strings(sandboxAddrs)
+	sort.Strings(providerAddrs)
+	sandboxes := map[string]sandbox.Spec{
+		config.ImplicitHostSandboxAddress: sandbox.ImplicitHostSandboxSpec(),
+	}
+	for _, block := range golden.Blocks[*sandbox.SandboxBlock](c) {
+		spec := block.SandboxSpec()
+		sandboxes[spec.Address] = spec
+	}
+	harnesses := map[string]harness.Spec{
+		config.ImplicitCopilotAddress: harness.ImplicitCopilotHarnessSpec(),
+	}
+	for _, block := range golden.Blocks[*harness.HarnessBlock](c) {
+		spec := block.HarnessSpec()
+		harnesses[spec.Address] = spec
+	}
+	return &postPlanResolver{
+		catalog: config.RootDefaultsCatalog{
+			HarnessAddrs:  harnessAddrs,
+			SandboxAddrs:  sandboxAddrs,
+			ProviderAddrs: providerAddrs,
+		},
+		providers:          providers,
+		sandboxes:          sandboxes,
+		harnesses:          harnesses,
+		sensitiveHarnesses: modulespec.HarnessSensitivity(c),
+	}
+}
+
+func (r *postPlanResolver) rootSnapshot() modulespec.RootExecutionSnapshot {
+	return modulespec.RootExecutionSnapshot{
+		Catalog:            r.catalog,
+		Providers:          r.providers,
+		Sandboxes:          r.sandboxes,
+		Harnesses:          r.harnesses,
+		SensitiveHarnesses: r.sensitiveHarnesses,
+	}
+}
+
+func (r *postPlanResolver) resolveNode(node *internalplan.NodeSpec) error {
+	root := r.rootSnapshot()
+	if strings.HasPrefix(node.Address, "research.dynamic.") {
+		resolved, err := modulespec.FinalizeDynamicResearchSnapshot(node.Config, root)
+		if err != nil {
+			return err
+		}
+		node.Config = resolved
+		return nil
+	}
+	resolved, err := modulespec.FinalizeResearchSnapshot(node.Config, root)
+	if err != nil {
+		return err
+	}
+	node.Config = resolved
+	return nil
+}
+
+func (r *postPlanResolver) resolveModulePlan(module modulespec.ModulePlan) (modulespec.ModulePlan, error) {
+	if module.Saved == nil {
+		return module, nil
+	}
+	nodes := module.Saved.Nodes()
+	nested := make(map[string]modulespec.ModulePlan, len(module.Modules))
+	maps.Copy(nested, module.Modules)
+	changed := false
+	for index := range nodes {
+		node := &nodes[index]
+		switch node.Kind {
+		case "module":
+			if node.Module == nil || node.Module.Plan == nil {
+				continue
+			}
+			name := strings.TrimPrefix(node.Address, "module.")
+			child, ok := nested[name]
+			if !ok {
+				child = modulespec.ModulePlan{
+					Parallelism: node.Module.Parallelism,
+					Timeout:     node.Module.Timeout,
+				}
+			}
+			child.Saved = node.Module.Plan
+			resolvedChild, err := r.resolveModulePlan(child)
+			if err != nil {
+				return modulespec.ModulePlan{}, err
+			}
+			node.Module.Plan = resolvedChild.Saved
+			nested[name] = resolvedChild
+			changed = true
+		case "research":
+			if err := r.resolveNode(node); err != nil {
+				return modulespec.ModulePlan{}, err
+			}
+			changed = true
+		}
+	}
+	resolved := module.Saved
+	if changed {
+		rebuilt, err := internalplan.NewForRunWithTools(
+			module.Saved.Directory(), module.Saved.RunDirectory(), nodes,
+			module.Saved.Outputs(), module.Saved.Context(), module.Saved.LocalExpressions(), module.Saved.Tools(),
+		)
+		if err != nil {
+			return modulespec.ModulePlan{}, err
+		}
+		resolved = rebuilt
+	}
+	updated := module
+	updated.Saved = resolved
+	updated.Modules = nested
+	return updated, nil
 }
 
 func s3ProviderForReference(planning golden.Config, value cty.Value) (s3spec.ProviderConfig, error) {

@@ -9,6 +9,7 @@ import (
 const (
 	ImplicitHostSandboxAddress = "sandbox.__implicit_host__"
 	ImplicitCopilotAddress     = "harness.__implicit_copilot__"
+	RootModuleScope            = "root"
 )
 
 type RefState string
@@ -20,14 +21,15 @@ const (
 )
 
 type OptionalRef struct {
-	State   RefState
-	Address string
+	State   RefState `json:"state,omitempty"`
+	Address string   `json:"address,omitempty"`
+	Scope   string   `json:"scope,omitempty"`
 }
 
 type RootDefaultsCatalog struct {
-	HarnessAddrs  []string
-	SandboxAddrs  []string
-	ProviderAddrs []string
+	HarnessAddrs  []string `json:"harness_addrs,omitempty"`
+	SandboxAddrs  []string `json:"sandbox_addrs,omitempty"`
+	ProviderAddrs []string `json:"provider_addrs,omitempty"`
 }
 
 type ExecutionTargetRefs struct {
