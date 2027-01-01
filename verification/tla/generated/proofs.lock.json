@@ -15,6 +15,19 @@
       "artifact_sha256": "33efed2364dce47cf2cce582eb2d605892d5eabb4dd35cc1472ccda79949227b",
       "distinct_states": 1602
     },
+    "Operator": {
+      "kind": "single",
+      "actors": [
+        "OperatorActor"
+      ],
+      "source_specs": [
+        "contracts/actors/operator_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Operator.tla",
+      "cfg_file": "verification/tla/generated/Operator.cfg",
+      "artifact_sha256": "aefe6cf21bfa8239ba2f06f8d945a7be89488c27e43b36d5c477a88abbac42b0",
+      "distinct_states": 19597
+    },
     "ResearchPhaseGate": {
       "kind": "single",
       "actors": [
