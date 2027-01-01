@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -96,7 +97,11 @@ func TestHookspurity_Adversarial(t *testing.T) {
 		t.Parallel()
 
 		workDir := t.TempDir()
-		binary := filepath.Join(workDir, "hookspurity")
+		binName := "hookspurity"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		binary := filepath.Join(workDir, binName)
 		build := exec.Command("go", "build", "-o", binary, "./cmd/hookspurity")
 		buildOutput, err := build.CombinedOutput()
 		require.NoError(t, err, "build hookspurity CLI: %s", buildOutput)

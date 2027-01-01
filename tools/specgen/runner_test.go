@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -441,7 +442,11 @@ func TestSpecgen_Adversarial(t *testing.T) {
 		workDir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(workDir, "go.mod"),
 			[]byte("module example.com/zero-spec-test\n\ngo 1.27.3\n"), 0o600))
-		bin := filepath.Join(workDir, "verify-tla-bin")
+		binName := "verify-tla-bin"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		bin := filepath.Join(workDir, binName)
 		build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./scripts/verify-tla.go")
 		build.Dir = root
 		output, err := build.CombinedOutput()
@@ -737,7 +742,7 @@ func TestSpecgen_DefaultGoDriftAndBaseRefSelection(t *testing.T) {
 	code, _, stderr = runSpecgen(t, Options{RepoRoot: root, Verifier: verifier2}, checkArgs...)
 	require.Equal(t, 1, code)
 	assert.Contains(t, stderr, "generated Go drifted")
-	assert.Contains(t, stderr, actorFileA)
+	assert.Contains(t, stderr, filepath.ToSlash(actorFileA))
 	assert.Equal(t, int64(0), verifier2.count(), "Go drift must fail before TLC")
 	assert.Equal(t, editedA, snapshotDir(t, goOutA), "--check-lock must not rewrite generated Go")
 	assert.Equal(t, beforeB, snapshotDir(t, goOutB))
@@ -897,7 +902,7 @@ func TestSpecgen_DefaultGoPackageOwnership(t *testing.T) {
 	code, _, stderr = runSpecgen(t, Options{RepoRoot: root, Verifier: checkVerifier}, checkArgs...)
 	require.Equal(t, 1, code)
 	assert.Contains(t, stderr, "generated Go drifted")
-	assert.Contains(t, stderr, actorFile)
+	assert.Contains(t, stderr, filepath.ToSlash(actorFile))
 	assert.Equal(t, int64(0), checkVerifier.count())
 	assert.Equal(t, edited, snapshotDir(t, goOut), "check-lock must not rewrite generated Go")
 
@@ -907,7 +912,7 @@ func TestSpecgen_DefaultGoPackageOwnership(t *testing.T) {
 	code, _, stderr = runSpecgen(t, Options{RepoRoot: root, Verifier: checkVerifier}, checkArgs...)
 	require.Equal(t, 1, code)
 	assert.Contains(t, stderr, "missing")
-	assert.Contains(t, stderr, actorFile)
+	assert.Contains(t, stderr, filepath.ToSlash(actorFile))
 	assert.Equal(t, int64(0), checkVerifier.count())
 	assert.Equal(t, missingSnapshot, snapshotDir(t, goOut), "missing counter file must not be recreated")
 }
@@ -984,7 +989,11 @@ func TestSpecgen_PinnedJarEnforcement(t *testing.T) {
 	require.NoError(t, os.Remove(repoJar))
 	require.NoError(t, os.WriteFile(externalJar, jarBytes, 0o600))
 
-	bin := filepath.Join(root, "specgen-bin")
+	binName := "specgen-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	bin := filepath.Join(root, binName)
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./tools/specgen/cmd/specgen")
 	build.Dir = repoRoot(t)
 	output, err := build.CombinedOutput()
