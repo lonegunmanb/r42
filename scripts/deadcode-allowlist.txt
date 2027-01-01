@@ -6,6 +6,18 @@
 #
 # Format: <file> <FuncOrMethod> # <mandatory reason>
 internal/evidence/artifact.go ArtifactEvidenceAccess.ReadPage # pre-existing v1.0.0 evidence pagination helper retained for upcoming projection tool parity
+contracts/actors/config_spec.go OnConfigureMode # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnSetSecret # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnDeleteSecret # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnListSecrets # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnResolveSecret # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnSetVars # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnResolveVars # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go OnDeleteRunScope # specgen action handler consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go Inv_RevisionBounded # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go Inv_ClusterNeverUsesDevFallback # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go Inv_DeletedRunHasNoActiveVars # specgen TLA invariant consumed at code-generation time, not runtime reachable
+contracts/actors/config_spec.go Inv_RunDeletePreservesSharedScopes # specgen TLA invariant consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnStart # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnRegisterEvidence # specgen action handler consumed at code-generation time, not runtime reachable
 contracts/actors/research_phase_gate_spec.go OnAcceptCollectionCheckpoint # specgen action handler consumed at code-generation time, not runtime reachable

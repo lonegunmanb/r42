@@ -2,6 +2,19 @@
   "schema_version": 1,
   "tla2tools_sha256": "d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5",
   "models": {
+    "Config": {
+      "kind": "single",
+      "actors": [
+        "ConfigActor"
+      ],
+      "source_specs": [
+        "contracts/actors/config_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Config.tla",
+      "cfg_file": "verification/tla/generated/Config.cfg",
+      "artifact_sha256": "33efed2364dce47cf2cce582eb2d605892d5eabb4dd35cc1472ccda79949227b",
+      "distinct_states": 1602
+    },
     "ResearchPhaseGate": {
       "kind": "single",
       "actors": [
