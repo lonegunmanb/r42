@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonegunmanb/r42/internal/harness"
 	module "github.com/lonegunmanb/r42/internal/module"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 )
 
 const (
@@ -25,8 +27,9 @@ const (
 )
 
 type InitOptions struct {
-	Upgrade bool
-	Fetch   module.FetchFunc
+	Upgrade        bool
+	Fetch          module.FetchFunc
+	PluginLockOpts nibharness.LockOptions
 }
 
 type marker struct {
@@ -88,6 +91,15 @@ func Init(ctx context.Context, sourceLocation, stateDirectory string, options In
 	staging := filepath.Join(temporary, "content")
 	if err = copyConfiguration(ctx, source, staging); err != nil {
 		return err
+	}
+	lockOpts := options.PluginLockOpts
+	lockOpts.Upgrade = options.PluginLockOpts.Upgrade || options.Upgrade || sourceChanged || interrupted
+	if _, _, err = harness.SyncPluginLockFile(ctx, staging, state, lockOpts); err != nil {
+		var cleanupErr error
+		if !interrupted {
+			cleanupErr = removeTransaction(transaction)
+		}
+		return errors.Join(fmt.Errorf("synchronize harness plugins: %w", err), cleanupErr)
 	}
 	initializedAt := time.Now().UTC()
 	encoded, err := json.MarshalIndent(marker{
