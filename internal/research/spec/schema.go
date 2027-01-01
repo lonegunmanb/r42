@@ -12,6 +12,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
+	r42config "github.com/lonegunmanb/r42/internal/config"
 	"github.com/lonegunmanb/r42/internal/debuglog"
 	"github.com/lonegunmanb/r42/internal/provider"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
@@ -30,6 +31,8 @@ var (
 type ResearchBlock struct {
 	*golden.BaseBlock
 	PhaseMode                       PhaseMode             `hcl:"phase_mode,optional"`
+	Sandbox                         cty.Value             `hcl:"sandbox,optional"`
+	Harness                         cty.Value             `hcl:"harness,optional"`
 	ModelProvider                   cty.Value             `hcl:"model_provider,optional"`
 	Model                           string                `hcl:"model"`
 	Profile                         *string               `hcl:"profile,optional"`
@@ -54,6 +57,7 @@ type ResearchBlock struct {
 	ToolUseBlocks                   []ToolUseBlock        `hcl:"tool_use,block"`
 	QCBlocks                        []QCBlock             `hcl:"qc,block"`
 	CollectionModelProvider         cty.Value             `hcl:"collection_model_provider,optional"`
+	CollectionBlocks                []CollectionBlock     `hcl:"collection,block"`
 	CollectionToolIDs               []string              `hcl:"collection_tool_ids,optional"`
 	CollectionMCPToolIDs            []string              `hcl:"collection_mcp_tool_ids,optional"`
 	CollectionMCPResourceIDs        []string              `hcl:"collection_mcp_resource_ids,optional"`
@@ -247,6 +251,10 @@ func (b *ResearchBlock) validateNativeStringFields() error {
 			if err := validateCollectionQCStringFields(nested, b.EvalContext()); err != nil {
 				return err
 			}
+		case "collection":
+			if err := validateStringAttributes(nested, b.EvalContext(), "collection", []string{"model"}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -387,6 +395,8 @@ func (b *ResearchBlock) Values() map[string]cty.Value {
 	values := map[string]cty.Value{
 		"path":                                b.plannedPath,
 		"phase_mode":                          cty.StringVal(string(b.planned.EffectivePhaseMode())),
+		"sandbox":                             optionalObjectValue(b.Sandbox),
+		"harness":                             optionalObjectValue(b.Harness),
 		"model_provider":                      optionalObjectValue(b.ModelProvider),
 		"model":                               cty.StringVal(b.Model),
 		"profile":                             cty.StringVal(b.planned.ProfileName()),
@@ -410,6 +420,7 @@ func (b *ResearchBlock) Values() map[string]cty.Value {
 		"tool_use":                            toolUseValues(b.planned.ToolUses),
 		"qc":                                  qcBlockValues(b.QCBlocks),
 		"collection_model_provider":           optionalObjectValue(b.CollectionModelProvider),
+		"collection":                          collectionBlockValues(b.CollectionBlocks),
 		"collection_tool_ids":                 stringListValue(b.CollectionToolIDs),
 		"collection_mcp_tool_ids":             stringListValue(b.CollectionMCPToolIDs),
 		"collection_mcp_resource_ids":         stringListValue(b.CollectionMCPResourceIDs),
@@ -490,6 +501,7 @@ func qcBlockValues(blocks []QCBlock) cty.Value {
 	block := blocks[0]
 	value := cty.ObjectVal(map[string]cty.Value{
 		"criteria":          qcCriteriaValue(block.Criteria),
+		"harness":           optionalObjectValue(block.Harness),
 		"model_provider":    optionalObjectValue(block.ModelProvider),
 		"model":             optionalStringValue(block.Model),
 		"reasoning_effort":  optionalStringValue(block.ReasoningEffort),
@@ -518,6 +530,7 @@ func qcCriteriaValue(value cty.Value) cty.Value {
 func qcBlockType() cty.Type {
 	return cty.Object(map[string]cty.Type{
 		"criteria":          cty.Map(cty.String),
+		"harness":           cty.EmptyObject,
 		"model_provider":    cty.EmptyObject,
 		"model":             cty.String,
 		"reasoning_effort":  cty.String,
@@ -545,6 +558,7 @@ func collectionQCBlockValues(blocks []CollectionQCBlock) cty.Value {
 	}
 	value := cty.ObjectVal(map[string]cty.Value{
 		"criteria":         criteria,
+		"harness":          optionalObjectValue(block.Harness),
 		"model_provider":   optionalObjectValue(block.ModelProvider),
 		"model":            optionalStringValue(block.Model),
 		"reasoning_effort": optionalStringValue(block.ReasoningEffort),
@@ -557,6 +571,7 @@ func collectionQCBlockValues(blocks []CollectionQCBlock) cty.Value {
 func collectionQCBlockType() cty.Type {
 	return cty.Object(map[string]cty.Type{
 		"criteria":         cty.Map(cty.String),
+		"harness":          cty.EmptyObject,
 		"model_provider":   cty.EmptyObject,
 		"model":            cty.String,
 		"reasoning_effort": cty.String,
@@ -565,8 +580,29 @@ func collectionQCBlockType() cty.Type {
 	})
 }
 
+func collectionBlockValues(blocks []CollectionBlock) cty.Value {
+	if len(blocks) != 1 {
+		return cty.ListValEmpty(collectionBlockType())
+	}
+	block := blocks[0]
+	value := cty.ObjectVal(map[string]cty.Value{
+		"harness":        optionalObjectValue(block.Harness),
+		"model_provider": optionalObjectValue(block.ModelProvider),
+		"model":          optionalStringValue(block.Model),
+	})
+	return cty.ListVal([]cty.Value{value})
+}
+
+func collectionBlockType() cty.Type {
+	return cty.Object(map[string]cty.Type{
+		"harness":        cty.EmptyObject,
+		"model_provider": cty.EmptyObject,
+		"model":          cty.String,
+	})
+}
+
 func optionalObjectValue(value cty.Value) cty.Value {
-	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) || value.IsNull() {
 		return cty.NullVal(cty.EmptyObject)
 	}
 	return value
@@ -641,6 +677,7 @@ type ToolUseBlock struct {
 
 type QCBlock struct {
 	Criteria         cty.Value      `hcl:"criteria"`
+	Harness          cty.Value      `hcl:"harness,optional"`
 	ModelProvider    cty.Value      `hcl:"model_provider,optional"`
 	Model            *string        `hcl:"model,optional"`
 	ReasoningEffort  *string        `hcl:"reasoning_effort,optional"`
@@ -658,11 +695,18 @@ type QCBlock struct {
 
 type CollectionQCBlock struct {
 	Criteria        cty.Value    `hcl:"criteria,optional"`
+	Harness         cty.Value    `hcl:"harness,optional"`
 	ModelProvider   cty.Value    `hcl:"model_provider,optional"`
 	Model           *string      `hcl:"model,optional"`
 	ReasoningEffort *string      `hcl:"reasoning_effort,optional"`
 	Permission      *Permission  `hcl:"permission,optional"`
 	RetryBlocks     []RetryBlock `hcl:"retry,block"`
+}
+
+type CollectionBlock struct {
+	Harness       cty.Value `hcl:"harness,optional"`
+	ModelProvider cty.Value `hcl:"model_provider,optional"`
+	Model         *string   `hcl:"model,optional"`
 }
 
 func (b *ResearchBlock) toConfig() (Config, error) {
@@ -674,6 +718,9 @@ func (b *ResearchBlock) toConfig() (Config, error) {
 	}
 	if len(b.CollectionQCBlocks) > 1 {
 		return Config{}, errors.New("research must have at most one collection_qc block")
+	}
+	if len(b.CollectionBlocks) > 1 {
+		return Config{}, errors.New("research must have at most one collection block")
 	}
 	if len(b.StarlarkBlocks) > 1 {
 		return Config{}, errors.New("research must have at most one starlark block")
@@ -690,9 +737,18 @@ func (b *ResearchBlock) toConfig() (Config, error) {
 	if b.FinalQCStrictness != nil && *b.FinalQCStrictness == "" {
 		return Config{}, errors.New("final_qc_strictness must not be empty")
 	}
+	var hclBlock *golden.HclBlock
+	if b.BaseBlock != nil {
+		hclBlock = b.HclBlock()
+	}
 	config := Config{
 		PhaseMode:           b.PhaseMode,
+		Sandbox:             b.Sandbox,
+		Harness:             b.Harness,
 		ModelProvider:       b.ModelProvider,
+		SandboxRef:          staticOptionalRef(hclBlock, "sandbox", b.Sandbox),
+		HarnessRef:          staticOptionalRef(hclBlock, "harness", b.Harness),
+		ModelProviderRef:    staticOptionalRef(hclBlock, "model_provider", b.ModelProvider),
 		Model:               b.Model,
 		Profile:             profile,
 		ReasoningEffort:     clonePointer(b.ReasoningEffort),
@@ -721,6 +777,7 @@ func (b *ResearchBlock) toConfig() (Config, error) {
 		ResearchAllowedBuiltinTools:     slices.Clone(b.ResearchAllowedBuiltinTools),
 		FinalQCAllowedBuiltinTools:      slices.Clone(b.FinalQCAllowedBuiltinTools),
 		CollectionModelProvider:         b.CollectionModelProvider,
+		CollectionModelProviderRef:      staticOptionalRef(hclBlock, "collection_model_provider", b.CollectionModelProvider),
 		CollectionSkillDirectories:      slices.Clone(b.CollectionSkillDirectories),
 		CollectionSkills:                slices.Clone(b.CollectionSkills),
 		CollectionDisabledSkills:        slices.Clone(b.CollectionDisabledSkills),
@@ -789,6 +846,12 @@ func (b *ResearchBlock) toConfig() (Config, error) {
 	}
 	if len(b.CollectionQCBlocks) == 1 {
 		config.CollectionQC, err = b.CollectionQCBlocks[0].toConfig()
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	if len(b.CollectionBlocks) == 1 {
+		config.Collection, err = b.CollectionBlocks[0].toConfig()
 		if err != nil {
 			return Config{}, err
 		}
@@ -869,7 +932,10 @@ func (b QCBlock) toConfig() (*QCConfig, error) {
 	}
 	config := &QCConfig{
 		Criteria:           criteria,
+		Harness:            b.Harness,
+		HarnessRef:         staticOptionalRef(nil, "harness", b.Harness),
 		ModelProvider:      b.ModelProvider,
+		ModelProviderRef:   staticOptionalRef(nil, "model_provider", b.ModelProvider),
 		Model:              clonePointer(b.Model),
 		ReasoningEffort:    clonePointer(b.ReasoningEffort),
 		ToolIDs:            slices.Clone(b.ToolIDs),
@@ -903,10 +969,13 @@ func (b CollectionQCBlock) toConfig() (*CollectionQCConfig, error) {
 		return nil, errors.New("collection qc must have at most one retry block")
 	}
 	config := &CollectionQCConfig{
-		ModelProvider:   b.ModelProvider,
-		Model:           clonePointer(b.Model),
-		ReasoningEffort: clonePointer(b.ReasoningEffort),
-		Permission:      clonePointer(b.Permission),
+		Harness:          b.Harness,
+		HarnessRef:       staticOptionalRef(nil, "harness", b.Harness),
+		ModelProvider:    b.ModelProvider,
+		ModelProviderRef: staticOptionalRef(nil, "model_provider", b.ModelProvider),
+		Model:            clonePointer(b.Model),
+		ReasoningEffort:  clonePointer(b.ReasoningEffort),
+		Permission:       clonePointer(b.Permission),
 	}
 	if hasValue(b.Criteria) {
 		criteria, err := normalizeCriteria(b.Criteria, "collection qc")
@@ -923,6 +992,35 @@ func (b CollectionQCBlock) toConfig() (*CollectionQCConfig, error) {
 		}
 	}
 	return config, nil
+}
+
+func (b CollectionBlock) toConfig() (*CollectionConfig, error) {
+	return &CollectionConfig{
+		Harness:          b.Harness,
+		HarnessRef:       staticOptionalRef(nil, "harness", b.Harness),
+		ModelProvider:    b.ModelProvider,
+		ModelProviderRef: staticOptionalRef(nil, "model_provider", b.ModelProvider),
+		Model:            clonePointer(b.Model),
+	}, nil
+}
+
+func staticOptionalRef(block *golden.HclBlock, attribute string, value cty.Value) r42config.OptionalRef {
+	if block != nil {
+		if _, ok := block.Attributes()[attribute]; !ok {
+			return r42config.OptionalRef{State: r42config.RefUnset}
+		}
+	}
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return r42config.OptionalRef{State: r42config.RefUnset}
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return r42config.OptionalRef{State: r42config.RefExplicitNull}
+	}
+	if address, _, ok := referenceIdentity(value); ok {
+		return r42config.OptionalRef{State: r42config.RefAddress, Address: address}
+	}
+	return r42config.OptionalRef{State: r42config.RefUnset}
 }
 
 func normalizeCriteria(value cty.Value, scope string) (cty.Value, error) {
@@ -1047,6 +1145,12 @@ func ArtifactsValueWithIDs(
 
 func cloneConfig(config Config) Config {
 	result := config
+	result.Sandbox = config.Sandbox
+	result.Harness = config.Harness
+	result.ModelProvider = config.ModelProvider
+	result.SandboxRef = config.SandboxRef
+	result.HarnessRef = config.HarnessRef
+	result.ModelProviderRef = config.ModelProviderRef
 	result.ReasoningEffort = cloneStringPointer(config.ReasoningEffort)
 	result.Prompt = cloneStringPointer(config.Prompt)
 	result.TerminateToolID = cloneStringPointer(config.TerminateToolID)
@@ -1066,6 +1170,12 @@ func cloneConfig(config Config) Config {
 	result.CollectionMCPToolIDs = slices.Clone(config.CollectionMCPToolIDs)
 	result.CollectionMCPResourceIDs = slices.Clone(config.CollectionMCPResourceIDs)
 	result.CollectionModelProvider = config.CollectionModelProvider
+	result.CollectionModelProviderRef = config.CollectionModelProviderRef
+	if config.Collection != nil {
+		collection := *config.Collection
+		collection.Model = cloneStringPointer(config.Collection.Model)
+		result.Collection = &collection
+	}
 	result.CollectionAllowedBuiltinTools = slices.Clone(config.CollectionAllowedBuiltinTools)
 	result.CollectionQCAllowedBuiltinTools = slices.Clone(config.CollectionQCAllowedBuiltinTools)
 	result.ResearchAllowedBuiltinTools = slices.Clone(config.ResearchAllowedBuiltinTools)

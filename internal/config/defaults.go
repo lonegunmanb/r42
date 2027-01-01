@@ -49,7 +49,7 @@ type ResolvedPhaseRefs struct {
 }
 
 type PhaseOverrideRefs struct {
-	Harness       string
+	Harness       OptionalRef
 	ModelProvider OptionalRef
 	Model         string
 }
@@ -76,8 +76,11 @@ func ResolveExecutionDefaults(root RootDefaultsCatalog, target ExecutionTargetRe
 
 func ResolvePhaseOverride(parent ResolvedPhaseRefs, override PhaseOverrideRefs) ResolvedPhaseRefs {
 	result := parent
-	if override.Harness != "" {
-		result.HarnessAddr = override.Harness
+	switch override.Harness.State {
+	case RefExplicitNull:
+		result.HarnessAddr = ""
+	case RefAddress:
+		result.HarnessAddr = override.Harness.Address
 	}
 	switch override.ModelProvider.State {
 	case RefExplicitNull:

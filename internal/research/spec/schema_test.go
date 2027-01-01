@@ -11,8 +11,11 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
+	configpkg "github.com/lonegunmanb/r42/internal/config"
+	harnesspkg "github.com/lonegunmanb/r42/internal/harness"
 	"github.com/lonegunmanb/r42/internal/provider"
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
+	sandboxpkg "github.com/lonegunmanb/r42/internal/sandbox"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1745,4 +1748,1422 @@ func parseResearchConfig(t *testing.T, source string) *researchTestConfig {
 	err := golden.InitConfig(config, golden.AsHclBlocks(body.Blocks, writeFile.Body().Blocks()))
 	require.NoError(t, err)
 	return config
+}
+
+var registerResearchV2Blocks sync.Once
+
+func registerResearchV2SchemaBlocks() {
+	registerResearchSchemaBlocks()
+	registerResearchV2Blocks.Do(func() {
+		golden.RegisterBlock(new(sandboxpkg.SandboxBlock))
+		golden.RegisterBlock(new(harnesspkg.HarnessBlock))
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockV2ReferenceKindValidation(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	tests := []struct {
+		name          string
+		source        string
+		expectedError string
+	}{
+		{
+			name: "sandbox accepts sandbox reference",
+			source: `
+sandbox "docker" {
+  runtime = "docker"
+  image   = "alpine:3"
+}
+research "static" "ok" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  sandbox       = sandbox.docker
+}
+`,
+		},
+		{
+			name: "harness accepts harness reference",
+			source: `
+harness "copilot" {}
+research "static" "ok" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = harness.copilot
+}
+`,
+		},
+		{
+			name: "sandbox rejects provider reference",
+			source: `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "static" "bad" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  sandbox       = model_provider.primary
+}
+`,
+			expectedError: "research sandbox must be a sandbox reference",
+		},
+		{
+			name: "harness rejects provider reference",
+			source: `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "static" "bad" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = model_provider.primary
+}
+`,
+			expectedError: "research harness must be a harness reference",
+		},
+		{
+			name: "sandbox rejects non-reference string",
+			source: `
+research "static" "bad" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  sandbox       = "not-a-ref"
+}
+`,
+			expectedError: "research sandbox must be a sandbox reference",
+		},
+		{
+			name: "harness rejects non-reference string",
+			source: `
+research "static" "bad" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = "not-a-ref"
+}
+`,
+			expectedError: "research harness must be a harness reference",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := parseResearchConfig(t, tt.source)
+			err := config.RunPlan()
+			if tt.expectedError != "" {
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tt.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			block := golden.Blocks[*researchspec.ResearchBlock](config)[0]
+			planned := block.ResearchConfig()
+			values := cty.ObjectVal(block.Values())
+			if tt.name == "sandbox accepts sandbox reference" {
+				assert.Equal(t, configpkg.RefAddress, planned.SandboxRef.State)
+				assert.Equal(t, "sandbox.docker", planned.SandboxRef.Address)
+				require.True(t, values.Type().HasAttribute("sandbox"))
+				assertReference(t, values.GetAttr("sandbox"), "sandbox.docker", "sandbox")
+				return
+			}
+			assert.Equal(t, configpkg.RefAddress, planned.HarnessRef.State)
+			assert.Equal(t, "harness.copilot", planned.HarnessRef.Address)
+			require.True(t, values.Type().HasAttribute("harness"))
+			assertReference(t, values.GetAttr("harness"), "harness.copilot", "harness")
+		})
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockCollectionBlockValidation(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	base := func(body string) string {
+		return `
+model_provider "collection" {
+  type     = "openai"
+  endpoint = "https://collection.example.test"
+}
+` + body
+	}
+
+	t.Run("collection block plans and exports values", func(t *testing.T) {
+		config := parseResearchConfig(t, base(`
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection {
+    model_provider = model_provider.collection
+    model          = "collection-model"
+  }
+}
+`))
+		require.NoError(t, config.RunPlan())
+		block := golden.Blocks[*researchspec.ResearchBlock](config)[0]
+		planned := block.ResearchConfig()
+		require.NotNil(t, planned.Collection)
+		assert.Equal(t, configpkg.RefAddress, planned.Collection.ModelProviderRef.State)
+		assert.Equal(t, "model_provider.collection", planned.Collection.ModelProviderRef.Address)
+		require.NotNil(t, planned.Collection.Model)
+		assert.Equal(t, "collection-model", *planned.Collection.Model)
+
+		effective, err := planned.EffectiveCollection(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, "model_provider.collection", effective.ModelProviderAddr)
+		assert.Equal(t, "collection-model", effective.Model)
+		assert.Equal(t, "collection-model", effective.Profile)
+
+		collectionValue := cty.ObjectVal(block.Values()).GetAttr("collection")
+		require.True(t, collectionValue.Type().IsListType())
+		require.Equal(t, 1, collectionValue.LengthInt())
+		entry := collectionValue.Index(cty.NumberIntVal(0))
+		assertReference(t, entry.GetAttr("model_provider"), "model_provider.collection", "provider")
+		assert.Equal(t, "collection-model", entry.GetAttr("model").AsString())
+	})
+
+	t.Run("collection model_provider conflicts with flat collection_model_provider", func(t *testing.T) {
+		for _, flat := range []string{
+			"collection_model_provider = model_provider.collection",
+			"collection_model_provider = null",
+		} {
+			config := parseResearchConfig(t, base(`
+research "static" "market" {
+  model                      = "model"
+  system_prompt              = "Research carefully."
+  `+flat+`
+  collection {
+    model_provider = model_provider.collection
+  }
+}
+`))
+			err := config.RunPlan()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, "collection model_provider cannot be combined with collection_model_provider")
+		}
+	})
+
+	t.Run("research_only rejects collection block", func(t *testing.T) {
+		config := parseResearchConfig(t, base(`
+research "static" "juror" {
+  phase_mode    = "research_only"
+  model         = "model"
+  system_prompt = "Review frozen data."
+  collection {}
+}
+`))
+		err := config.RunPlan()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "research_only forbids collection")
+	})
+
+	t.Run("collection_only accepts collection block", func(t *testing.T) {
+		config := parseResearchConfig(t, base(`
+fixture_tool "submit" {}
+research "static" "builder" {
+  phase_mode    = "collection_only"
+  model         = "model"
+  system_prompt = "Collect and calculate."
+  collection {
+    model = "collection-model"
+  }
+  tool_use "submit" {
+    tool_id   = fixture_tool.submit.id
+    terminate = true
+  }
+}
+`))
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.NotNil(t, planned.Collection)
+		require.NotNil(t, planned.Collection.Model)
+		assert.Equal(t, "collection-model", *planned.Collection.Model)
+	})
+
+	t.Run("collection model must be a string", func(t *testing.T) {
+		config := parseResearchConfig(t, base(`
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection {
+    model = 123
+  }
+}
+`))
+		err := config.RunPlan()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "collection model must be a string")
+	})
+
+	t.Run("two collection blocks are rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, base(`
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection {}
+  collection {}
+}
+`))
+		err := config.RunPlan()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "research must have at most one collection block")
+	})
+
+	t.Run("sub-blocks reject sandbox attribute", func(t *testing.T) {
+		tests := []string{
+			"collection {\n sandbox = model_provider.collection\n}",
+			"collection_qc {\n sandbox = model_provider.collection\n}",
+			"qc {\n criteria = { accuracy = \"be accurate\" }\n sandbox = model_provider.collection\n}",
+		}
+		for _, nested := range tests {
+			config := parseResearchConfig(t, base(`
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  `+nested+`
+}
+`))
+			err := config.RunPlan()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, "sandbox")
+		}
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockTriStateModelProviderInheritance(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+
+	t.Run("omitted qc model_provider inherits research provider", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "static" "market" {
+  model_provider = model_provider.primary
+  model          = "model"
+  system_prompt  = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		assert.Equal(t, configpkg.RefAddress, planned.ModelProviderRef.State)
+		assert.Equal(t, "model_provider.primary", planned.ModelProviderRef.Address)
+		assert.Equal(t, configpkg.RefUnset, planned.QC.ModelProviderRef.State)
+
+		effective, err := planned.EffectiveQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, "model_provider.primary", effective.ModelProviderAddr)
+		assertReference(t, effective.ModelProvider, "model_provider.primary", "provider")
+	})
+
+	t.Run("explicit null qc model_provider clears inheritance", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "static" "market" {
+  model_provider = model_provider.primary
+  model          = "model"
+  system_prompt  = "Research carefully."
+  qc {
+    criteria       = { accuracy = "be accurate" }
+    model_provider = null
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		assert.Equal(t, configpkg.RefExplicitNull, planned.QC.ModelProviderRef.State)
+
+		effective, err := planned.EffectiveQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Empty(t, effective.ModelProviderAddr)
+		assertNoProviderReference(t, effective.ModelProvider)
+	})
+
+	t.Run("explicit null collection and collection_qc model_provider clears inheritance", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "static" "market" {
+  model_provider = model_provider.primary
+  model          = "model"
+  system_prompt  = "Research carefully."
+  collection {
+    model_provider = null
+  }
+  collection_qc {
+    model_provider = null
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.NotNil(t, planned.Collection)
+		assert.Equal(t, configpkg.RefExplicitNull, planned.Collection.ModelProviderRef.State)
+		assert.Equal(t, configpkg.RefExplicitNull, planned.CollectionQC.ModelProviderRef.State)
+
+		collection, err := planned.EffectiveCollection(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Empty(t, collection.ModelProviderAddr)
+		assertNoProviderReference(t, collection.ModelProvider)
+
+		collectionQC, err := planned.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Empty(t, collectionQC.ModelProviderAddr)
+		assertNoProviderReference(t, collectionQC.ModelProvider)
+	})
+
+	t.Run("explicit null research model_provider does not inherit", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "static" "market" {
+  model_provider = null
+  model          = "model"
+  system_prompt  = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		assert.Equal(t, configpkg.RefExplicitNull, planned.ModelProviderRef.State)
+
+		effective, err := planned.EffectiveQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Empty(t, effective.ModelProviderAddr)
+		assertNoProviderReference(t, effective.ModelProvider)
+	})
+}
+
+func assertNoProviderReference(t *testing.T, value cty.Value) {
+	t.Helper()
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return
+	}
+	assert.True(t, value.IsNull(), "expected no model_provider reference, got %#v", value)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockV2ValuesExport(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+sandbox "docker" {
+  runtime = "docker"
+  image   = "alpine:3"
+}
+harness "copilot" {}
+model_provider "collection" {
+  type     = "openai"
+  endpoint = "https://collection.example.test"
+}
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  sandbox       = sandbox.docker
+  harness       = harness.copilot
+  collection {
+    harness        = harness.copilot
+    model_provider = model_provider.collection
+    model          = "collection-model"
+  }
+  collection_qc {
+    harness = harness.copilot
+  }
+  qc {
+    criteria = { accuracy = "be accurate" }
+    harness  = harness.copilot
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	values := cty.ObjectVal(golden.Blocks[*researchspec.ResearchBlock](config)[0].Values())
+
+	require.True(t, values.Type().HasAttribute("sandbox"))
+	require.True(t, values.Type().HasAttribute("harness"))
+	require.True(t, values.Type().HasAttribute("collection"))
+	assertReference(t, values.GetAttr("sandbox"), "sandbox.docker", "sandbox")
+	assertReference(t, values.GetAttr("harness"), "harness.copilot", "harness")
+
+	collection := values.GetAttr("collection")
+	require.True(t, collection.Type().IsListType())
+	require.Equal(t, 1, collection.LengthInt())
+	entry := collection.Index(cty.NumberIntVal(0))
+	assertReference(t, entry.GetAttr("harness"), "harness.copilot", "harness")
+	assertReference(t, entry.GetAttr("model_provider"), "model_provider.collection", "provider")
+	assert.Equal(t, "collection-model", entry.GetAttr("model").AsString())
+
+	qc := values.GetAttr("qc").Index(cty.NumberIntVal(0))
+	assertReference(t, qc.GetAttr("harness"), "harness.copilot", "harness")
+	collectionQC := values.GetAttr("collection_qc").Index(cty.NumberIntVal(0))
+	assertReference(t, collectionQC.GetAttr("harness"), "harness.copilot", "harness")
+}
+
+func TestDynamicTaskV2AttributesAndTriState(t *testing.T) {
+	t.Parallel()
+
+	sandboxRef := referenceValue("sandbox.docker", "sandbox")
+	harnessRef := referenceValue("harness.copilot", "harness")
+	researchProvider := referenceValue("model_provider.research", "provider")
+	collectionProvider := referenceValue("model_provider.collection", "provider")
+	qcProvider := referenceValue("model_provider.qc", "provider")
+
+	task := cty.ObjectVal(map[string]cty.Value{
+		"model":          cty.StringVal("wire-model"),
+		"system_prompt":  cty.StringVal("Research carefully."),
+		"model_provider": researchProvider,
+		"sandbox":        sandboxRef,
+		"harness":        harnessRef,
+		"collection": cty.ObjectVal(map[string]cty.Value{
+			"harness":        harnessRef,
+			"model_provider": collectionProvider,
+			"model":          cty.StringVal("collection-model"),
+		}),
+		"collection_qc": cty.ObjectVal(map[string]cty.Value{
+			"harness":        harnessRef,
+			"model_provider": cty.NullVal(cty.DynamicPseudoType),
+		}),
+		"qc": cty.ObjectVal(map[string]cty.Value{
+			"criteria":       cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")}),
+			"harness":        harnessRef,
+			"model_provider": cty.NullVal(cty.DynamicPseudoType),
+		}),
+		"artifact": cty.EmptyObjectVal,
+		"retry":    cty.NullVal(cty.DynamicPseudoType),
+	})
+
+	config, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	assert.Equal(t, configpkg.RefAddress, config.SandboxRef.State)
+	assert.Equal(t, "sandbox.docker", config.SandboxRef.Address)
+	assert.Equal(t, configpkg.RefAddress, config.HarnessRef.State)
+	assert.Equal(t, "harness.copilot", config.HarnessRef.Address)
+	assert.Equal(t, configpkg.RefAddress, config.ModelProviderRef.State)
+	assert.Equal(t, "model_provider.research", config.ModelProviderRef.Address)
+
+	require.NotNil(t, config.Collection)
+	assert.Equal(t, configpkg.RefAddress, config.Collection.HarnessRef.State)
+	assert.Equal(t, "harness.copilot", config.Collection.HarnessRef.Address)
+	assert.Equal(t, configpkg.RefAddress, config.Collection.ModelProviderRef.State)
+	assert.Equal(t, "model_provider.collection", config.Collection.ModelProviderRef.Address)
+	require.NotNil(t, config.Collection.Model)
+	assert.Equal(t, "collection-model", *config.Collection.Model)
+
+	require.NotNil(t, config.CollectionQC)
+	assert.Equal(t, configpkg.RefAddress, config.CollectionQC.HarnessRef.State)
+	assert.Equal(t, configpkg.RefExplicitNull, config.CollectionQC.ModelProviderRef.State)
+
+	require.NotNil(t, config.QC)
+	assert.Equal(t, configpkg.RefAddress, config.QC.HarnessRef.State)
+	assert.Equal(t, configpkg.RefExplicitNull, config.QC.ModelProviderRef.State)
+	assert.Equal(t, qcProvider.Type().AttributeTypes()["address"], cty.String)
+
+	effectiveQC, err := config.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.copilot", effectiveQC.HarnessAddr)
+	assert.Empty(t, effectiveQC.ModelProviderAddr)
+	assertNoProviderReference(t, effectiveQC.ModelProvider)
+
+	effectiveCollection, err := config.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.copilot", effectiveCollection.HarnessAddr)
+	assert.Equal(t, "model_provider.collection", effectiveCollection.ModelProviderAddr)
+	assert.Equal(t, "collection-model", effectiveCollection.Model)
+
+	planned, err := researchspec.PlanDynamicTasks(cty.TupleVal([]cty.Value{task}))
+	require.NoError(t, err)
+	plannedTask := planned.Index(cty.NumberIntVal(0))
+	require.True(t, plannedTask.Type().HasAttribute("sandbox"))
+	require.True(t, plannedTask.Type().HasAttribute("harness"))
+	require.True(t, plannedTask.Type().HasAttribute("collection"))
+	assertReference(t, plannedTask.GetAttr("sandbox"), "sandbox.docker", "sandbox")
+	assertReference(t, plannedTask.GetAttr("harness"), "harness.copilot", "harness")
+	assertReference(t, plannedTask.GetAttr("collection").GetAttr("model_provider"), "model_provider.collection", "provider")
+}
+
+func TestDynamicTaskTriStateUnsetInheritsResearchProvider(t *testing.T) {
+	t.Parallel()
+
+	researchProvider := referenceValue("model_provider.research", "provider")
+	task := cty.ObjectVal(map[string]cty.Value{
+		"model":          cty.StringVal("wire-model"),
+		"system_prompt":  cty.StringVal("Research carefully."),
+		"model_provider": researchProvider,
+		"qc": cty.ObjectVal(map[string]cty.Value{
+			"criteria": cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")}),
+		}),
+		"artifact": cty.EmptyObjectVal,
+		"retry":    cty.NullVal(cty.DynamicPseudoType),
+	})
+
+	config, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	require.NotNil(t, config.QC)
+	assert.Equal(t, configpkg.RefUnset, config.QC.ModelProviderRef.State)
+
+	effective, err := config.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "model_provider.research", effective.ModelProviderAddr)
+	assertReference(t, effective.ModelProvider, "model_provider.research", "provider")
+}
+
+func TestDynamicTaskRejectsSubBlockUnknownAndSandboxAttributes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		task          cty.Value
+		expectedError string
+	}{
+		{
+			name: "qc rejects sandbox",
+			task: cty.ObjectVal(map[string]cty.Value{
+				"model":         cty.StringVal("wire-model"),
+				"system_prompt": cty.StringVal("Research carefully."),
+				"qc": cty.ObjectVal(map[string]cty.Value{
+					"criteria": cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")}),
+					"sandbox":  referenceValue("sandbox.docker", "sandbox"),
+				}),
+				"artifact": cty.EmptyObjectVal,
+				"retry":    cty.NullVal(cty.DynamicPseudoType),
+			}),
+			expectedError: `qc contains unsupported attribute "sandbox"`,
+		},
+		{
+			name: "collection_qc rejects sandbox",
+			task: cty.ObjectVal(map[string]cty.Value{
+				"model":         cty.StringVal("wire-model"),
+				"system_prompt": cty.StringVal("Research carefully."),
+				"collection_qc": cty.ObjectVal(map[string]cty.Value{
+					"sandbox": referenceValue("sandbox.docker", "sandbox"),
+				}),
+				"artifact": cty.EmptyObjectVal,
+				"retry":    cty.NullVal(cty.DynamicPseudoType),
+			}),
+			expectedError: `collection_qc contains unsupported attribute "sandbox"`,
+		},
+		{
+			name: "collection rejects unknown attribute",
+			task: cty.ObjectVal(map[string]cty.Value{
+				"model":         cty.StringVal("wire-model"),
+				"system_prompt": cty.StringVal("Research carefully."),
+				"collection": cty.ObjectVal(map[string]cty.Value{
+					"unknown": cty.NumberIntVal(1),
+				}),
+				"artifact": cty.EmptyObjectVal,
+				"retry":    cty.NullVal(cty.DynamicPseudoType),
+			}),
+			expectedError: `collection contains unsupported attribute "unknown"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := researchspec.DecodeDynamicTask(tt.task)
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.expectedError)
+		})
+	}
+}
+
+func TestDynamicTaskCollectionConflictWithFlatCollectionModelProvider(t *testing.T) {
+	t.Parallel()
+
+	for _, flat := range []cty.Value{
+		referenceValue("model_provider.collection", "provider"),
+		cty.NullVal(cty.DynamicPseudoType),
+	} {
+		task := cty.ObjectVal(map[string]cty.Value{
+			"model":                     cty.StringVal("wire-model"),
+			"system_prompt":             cty.StringVal("Research carefully."),
+			"collection_model_provider": flat,
+			"collection": cty.ObjectVal(map[string]cty.Value{
+				"model_provider": referenceValue("model_provider.other", "provider"),
+			}),
+			"artifact": cty.EmptyObjectVal,
+			"retry":    cty.NullVal(cty.DynamicPseudoType),
+		})
+		_, err := researchspec.DecodeDynamicTask(task)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "collection model_provider cannot be combined with collection_model_provider")
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestEffectivePhaseProfileTracksExplicitChildModel(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "research-model"
+  profile       = "research-profile"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    model    = "research-model"
+  }
+  collection_qc {
+    model = "research-model"
+  }
+  collection {
+    model = "research-model"
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+
+	effectiveQC, err := planned.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "research-model", effectiveQC.Profile)
+
+	effectiveCollectionQC, err := planned.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "research-model", effectiveCollectionQC.Profile)
+
+	effectiveCollection, err := planned.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "research-model", effectiveCollection.Profile)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockSubBlockReferenceKindValidation(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	base := `
+sandbox "docker" {
+  runtime = "docker"
+  image   = "alpine:3"
+}
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+`
+	tests := []struct {
+		name          string
+		body          string
+		expectedError string
+	}{
+		{
+			name: "qc harness rejects provider reference",
+			body: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    harness  = model_provider.primary
+  }
+}
+`,
+			expectedError: "qc harness must be a harness reference",
+		},
+		{
+			name: "collection_qc harness rejects provider reference",
+			body: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection_qc {
+    harness = model_provider.primary
+  }
+}
+`,
+			expectedError: "collection qc harness must be a harness reference",
+		},
+		{
+			name: "collection harness rejects provider reference",
+			body: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection {
+    harness = model_provider.primary
+  }
+}
+`,
+			expectedError: "collection harness must be a harness reference",
+		},
+		{
+			name: "qc model_provider rejects sandbox reference",
+			body: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria       = { accuracy = "be accurate" }
+    model_provider = sandbox.docker
+  }
+}
+`,
+			expectedError: "qc model_provider must be a provider reference",
+		},
+		{
+			name: "collection_qc model_provider rejects sandbox reference",
+			body: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection_qc {
+    model_provider = sandbox.docker
+  }
+}
+`,
+			expectedError: "collection qc model_provider must be a provider reference",
+		},
+		{
+			name: "collection model_provider rejects sandbox reference",
+			body: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection {
+    model_provider = sandbox.docker
+  }
+}
+`,
+			expectedError: "collection model_provider must be a provider reference",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := parseResearchConfig(t, base+tt.body)
+			err := config.RunPlan()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.expectedError)
+		})
+	}
+}
+
+func TestValidateOptionalRefBranches(t *testing.T) {
+	t.Parallel()
+
+	criteria := cty.MapVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")})
+	validConfig := func() researchspec.Config {
+		return researchspec.Config{
+			Model:               "model",
+			SystemPrompt:        "Research carefully.",
+			CollectionBatchSize: researchspec.DefaultCollectionBatchSize,
+		}
+	}
+	emptyModel := " "
+	tests := []struct {
+		name          string
+		validate      func() error
+		expectedError string
+	}{
+		{
+			name: "valid config",
+			validate: func() error {
+				return validConfig().Validate()
+			},
+		},
+		{
+			name: "valid explicit null refs",
+			validate: func() error {
+				config := validConfig()
+				explicitNull := configpkg.OptionalRef{State: configpkg.RefExplicitNull}
+				config.SandboxRef = explicitNull
+				config.HarnessRef = explicitNull
+				config.ModelProviderRef = explicitNull
+				config.CollectionModelProviderRef = explicitNull
+				return config.Validate()
+			},
+		},
+		{
+			name: "research sandbox ref invalid state",
+			validate: func() error {
+				config := validConfig()
+				config.SandboxRef = configpkg.OptionalRef{State: configpkg.RefState("bogus")}
+				return config.Validate()
+			},
+			expectedError: `research sandbox reference has unsupported state "bogus"`,
+		},
+		{
+			name: "research sandbox ref invalid prefix",
+			validate: func() error {
+				config := validConfig()
+				config.SandboxRef = configpkg.OptionalRef{State: configpkg.RefAddress, Address: "model_provider.primary"}
+				return config.Validate()
+			},
+			expectedError: "research sandbox must be a sandbox reference",
+		},
+		{
+			name: "research harness value wrong kind",
+			validate: func() error {
+				config := validConfig()
+				config.Harness = referenceValue("model_provider.primary", "provider")
+				return config.Validate()
+			},
+			expectedError: "research harness must be a harness reference",
+		},
+		{
+			name: "research harness ref invalid prefix",
+			validate: func() error {
+				config := validConfig()
+				config.HarnessRef = configpkg.OptionalRef{State: configpkg.RefAddress, Address: "sandbox.docker"}
+				return config.Validate()
+			},
+			expectedError: "research harness must be a harness reference",
+		},
+		{
+			name: "research model_provider ref invalid prefix",
+			validate: func() error {
+				config := validConfig()
+				config.ModelProviderRef = configpkg.OptionalRef{State: configpkg.RefAddress, Address: "harness.copilot"}
+				return config.Validate()
+			},
+			expectedError: "research model_provider must be a provider reference",
+		},
+		{
+			name: "research collection_model_provider ref invalid prefix",
+			validate: func() error {
+				config := validConfig()
+				config.CollectionModelProviderRef = configpkg.OptionalRef{State: configpkg.RefAddress, Address: "sandbox.docker"}
+				return config.Validate()
+			},
+			expectedError: "research collection_model_provider must be a provider reference",
+		},
+		{
+			name: "valid collection config",
+			validate: func() error {
+				return (researchspec.CollectionConfig{}).Validate()
+			},
+		},
+		{
+			name: "collection harness value wrong kind",
+			validate: func() error {
+				return (researchspec.CollectionConfig{Harness: referenceValue("model_provider.primary", "provider")}).Validate()
+			},
+			expectedError: "collection harness must be a harness reference",
+		},
+		{
+			name: "collection harness ref invalid state",
+			validate: func() error {
+				return (researchspec.CollectionConfig{HarnessRef: configpkg.OptionalRef{State: configpkg.RefState("bogus")}}).Validate()
+			},
+			expectedError: `collection harness reference has unsupported state "bogus"`,
+		},
+		{
+			name: "collection model_provider ref invalid prefix",
+			validate: func() error {
+				return (researchspec.CollectionConfig{ModelProviderRef: configpkg.OptionalRef{State: configpkg.RefAddress, Address: "harness.copilot"}}).Validate()
+			},
+			expectedError: "collection model_provider must be a provider reference",
+		},
+		{
+			name: "collection model_provider ref invalid state",
+			validate: func() error {
+				return (researchspec.CollectionConfig{ModelProviderRef: configpkg.OptionalRef{State: configpkg.RefState("bogus")}}).Validate()
+			},
+			expectedError: `collection model_provider reference has unsupported state "bogus"`,
+		},
+		{
+			name: "collection model must not be empty",
+			validate: func() error {
+				return (researchspec.CollectionConfig{Model: &emptyModel}).Validate()
+			},
+			expectedError: "collection model must not be empty",
+		},
+		{
+			name: "valid qc config",
+			validate: func() error {
+				return (researchspec.QCConfig{Criteria: criteria}).Validate()
+			},
+		},
+		{
+			name: "qc harness ref invalid state",
+			validate: func() error {
+				return (researchspec.QCConfig{Criteria: criteria, HarnessRef: configpkg.OptionalRef{State: configpkg.RefState("bogus")}}).Validate()
+			},
+			expectedError: `qc harness reference has unsupported state "bogus"`,
+		},
+		{
+			name: "qc model_provider ref invalid prefix",
+			validate: func() error {
+				return (researchspec.QCConfig{Criteria: criteria, ModelProviderRef: configpkg.OptionalRef{State: configpkg.RefAddress, Address: "sandbox.docker"}}).Validate()
+			},
+			expectedError: "qc model_provider must be a provider reference",
+		},
+		{
+			name: "valid collection qc config",
+			validate: func() error {
+				return (researchspec.CollectionQCConfig{}).Validate()
+			},
+		},
+		{
+			name: "collection qc harness value wrong kind",
+			validate: func() error {
+				return (researchspec.CollectionQCConfig{Harness: referenceValue("model_provider.primary", "provider")}).Validate()
+			},
+			expectedError: "collection qc harness must be a harness reference",
+		},
+		{
+			name: "collection qc model_provider ref invalid state",
+			validate: func() error {
+				return (researchspec.CollectionQCConfig{ModelProviderRef: configpkg.OptionalRef{State: configpkg.RefState("bogus")}}).Validate()
+			},
+			expectedError: `collection qc model_provider reference has unsupported state "bogus"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.validate()
+			if tt.expectedError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.expectedError)
+		})
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestEffectivePhaseHarnessInheritanceAndOverride(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+harness "research" {}
+harness "collection" {}
+harness "collection_qc" {}
+harness "qc" {}
+
+research "static" "inherit" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = harness.research
+  qc {
+    criteria = { accuracy = "be accurate" }
+  }
+  collection_qc {}
+  collection {}
+}
+
+research "static" "override" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = harness.research
+  qc {
+    criteria = { accuracy = "be accurate" }
+    harness  = harness.qc
+  }
+  collection_qc {
+    harness = harness.collection_qc
+  }
+  collection {
+    harness = harness.collection
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	blocks := golden.Blocks[*researchspec.ResearchBlock](config)
+	require.Len(t, blocks, 2)
+	var inherit, override researchspec.Config
+	for _, block := range blocks {
+		switch block.Name() {
+		case "inherit":
+			inherit = block.ResearchConfig()
+		case "override":
+			override = block.ResearchConfig()
+		}
+	}
+
+	effectiveQC, err := inherit.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.research", effectiveQC.HarnessAddr)
+	effectiveCollectionQC, err := inherit.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.research", effectiveCollectionQC.HarnessAddr)
+	effectiveCollection, err := inherit.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.research", effectiveCollection.HarnessAddr)
+
+	effectiveQC, err = override.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.qc", effectiveQC.HarnessAddr)
+	effectiveCollectionQC, err = override.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.collection_qc", effectiveCollectionQC.HarnessAddr)
+	effectiveCollection, err = override.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.collection", effectiveCollection.HarnessAddr)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestEffectivePhaseHarnessExplicitNullClearsInheritedAddress(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+harness "copilot" {}
+
+research "static" "inherit" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = harness.copilot
+  qc {
+    criteria = { accuracy = "be accurate" }
+  }
+  collection_qc {}
+  collection {}
+}
+
+research "static" "clear" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  harness       = harness.copilot
+  qc {
+    criteria = { accuracy = "be accurate" }
+    harness  = null
+  }
+  collection_qc {
+    harness = null
+  }
+  collection {
+    harness = null
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	blocks := golden.Blocks[*researchspec.ResearchBlock](config)
+	require.Len(t, blocks, 2)
+	var inheritCfg, clearCfg researchspec.Config
+	for _, block := range blocks {
+		switch block.Name() {
+		case "inherit":
+			inheritCfg = block.ResearchConfig()
+		case "clear":
+			clearCfg = block.ResearchConfig()
+		}
+	}
+
+	inheritedQC, err := inheritCfg.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.copilot", inheritedQC.HarnessAddr)
+	inheritedCollectionQC, err := inheritCfg.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.copilot", inheritedCollectionQC.HarnessAddr)
+	inheritedCollection, err := inheritCfg.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Equal(t, "harness.copilot", inheritedCollection.HarnessAddr)
+
+	clearedQC, err := clearCfg.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Empty(t, clearedQC.HarnessAddr)
+	clearedCollectionQC, err := clearCfg.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Empty(t, clearedCollectionQC.HarnessAddr)
+	clearedCollection, err := clearCfg.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Empty(t, clearedCollection.HarnessAddr)
+}
+
+func TestDynamicTaskV2ValidationErrors(t *testing.T) {
+	t.Parallel()
+
+	criteria := cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")})
+	baseTask := func() map[string]cty.Value {
+		return map[string]cty.Value{
+			"model":         cty.StringVal("wire-model"),
+			"system_prompt": cty.StringVal("Research carefully."),
+			"artifact":      cty.EmptyObjectVal,
+			"retry":         cty.NullVal(cty.DynamicPseudoType),
+		}
+	}
+	tests := []struct {
+		name          string
+		mutate        func(map[string]cty.Value)
+		expectedError string
+	}{
+		{
+			name: "collection must be an object",
+			mutate: func(task map[string]cty.Value) {
+				task["collection"] = cty.StringVal("not-an-object")
+			},
+			expectedError: "collection must be an object",
+		},
+		{
+			name: "collection model must be a string",
+			mutate: func(task map[string]cty.Value) {
+				task["collection"] = cty.ObjectVal(map[string]cty.Value{"model": cty.NumberIntVal(1)})
+			},
+			expectedError: "collection model must be a string",
+		},
+		{
+			name: "collection harness rejects provider reference",
+			mutate: func(task map[string]cty.Value) {
+				task["collection"] = cty.ObjectVal(map[string]cty.Value{
+					"harness": referenceValue("model_provider.primary", "provider"),
+				})
+			},
+			expectedError: "collection harness must be a harness reference",
+		},
+		{
+			name: "collection model_provider rejects sandbox reference",
+			mutate: func(task map[string]cty.Value) {
+				task["collection"] = cty.ObjectVal(map[string]cty.Value{
+					"model_provider": referenceValue("sandbox.docker", "sandbox"),
+				})
+			},
+			expectedError: "collection model_provider must be a provider reference",
+		},
+		{
+			name: "collection_qc must be an object",
+			mutate: func(task map[string]cty.Value) {
+				task["collection_qc"] = cty.StringVal("bad")
+			},
+			expectedError: "collection_qc must be an object",
+		},
+		{
+			name: "collection_qc rejects unknown attribute",
+			mutate: func(task map[string]cty.Value) {
+				task["collection_qc"] = cty.ObjectVal(map[string]cty.Value{"unknown": cty.NumberIntVal(1)})
+			},
+			expectedError: `collection_qc contains unsupported attribute "unknown"`,
+		},
+		{
+			name: "qc must be an object",
+			mutate: func(task map[string]cty.Value) {
+				task["qc"] = cty.StringVal("bad")
+			},
+			expectedError: "qc must be an object",
+		},
+		{
+			name: "qc rejects unknown attribute",
+			mutate: func(task map[string]cty.Value) {
+				task["qc"] = cty.ObjectVal(map[string]cty.Value{
+					"criteria": criteria,
+					"unknown":  cty.NumberIntVal(1),
+				})
+			},
+			expectedError: `qc contains unsupported attribute "unknown"`,
+		},
+		{
+			name: "sandbox rejects provider reference",
+			mutate: func(task map[string]cty.Value) {
+				task["sandbox"] = referenceValue("model_provider.primary", "provider")
+			},
+			expectedError: "research sandbox must be a sandbox reference",
+		},
+		{
+			name: "harness rejects provider reference",
+			mutate: func(task map[string]cty.Value) {
+				task["harness"] = referenceValue("model_provider.primary", "provider")
+			},
+			expectedError: "research harness must be a harness reference",
+		},
+		{
+			name: "sandbox rejects non-reference string",
+			mutate: func(task map[string]cty.Value) {
+				task["sandbox"] = cty.StringVal("not-a-ref")
+			},
+			expectedError: "research sandbox must be a sandbox reference",
+		},
+		{
+			name: "harness rejects non-reference string",
+			mutate: func(task map[string]cty.Value) {
+				task["harness"] = cty.StringVal("not-a-ref")
+			},
+			expectedError: "research harness must be a harness reference",
+		},
+		{
+			name: "research_only rejects collection block",
+			mutate: func(task map[string]cty.Value) {
+				task["phase_mode"] = cty.StringVal("research_only")
+				task["collection"] = cty.EmptyObjectVal
+			},
+			expectedError: "research_only forbids collection",
+		},
+		{
+			name: "research_only rejects explicit null collection_model_provider",
+			mutate: func(task map[string]cty.Value) {
+				task["phase_mode"] = cty.StringVal("research_only")
+				task["collection_model_provider"] = cty.NullVal(cty.DynamicPseudoType)
+			},
+			expectedError: "research_only forbids collection_model_provider",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			task := baseTask()
+			tt.mutate(task)
+			_, err := researchspec.DecodeDynamicTask(cty.ObjectVal(task))
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.expectedError)
+		})
+	}
+}
+
+func TestDynamicTaskExplicitNullReferences(t *testing.T) {
+	t.Parallel()
+
+	criteria := cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")})
+	task := cty.ObjectVal(map[string]cty.Value{
+		"model":                     cty.StringVal("wire-model"),
+		"system_prompt":             cty.StringVal("Research carefully."),
+		"model_provider":            referenceValue("model_provider.research", "provider"),
+		"sandbox":                   cty.NullVal(cty.DynamicPseudoType),
+		"harness":                   cty.NullVal(cty.DynamicPseudoType),
+		"collection_model_provider": cty.NullVal(cty.DynamicPseudoType),
+		"collection":                cty.NullVal(cty.DynamicPseudoType),
+		"collection_qc": cty.ObjectVal(map[string]cty.Value{
+			"model_provider": cty.NullVal(cty.DynamicPseudoType),
+		}),
+		"qc": cty.ObjectVal(map[string]cty.Value{
+			"criteria":       criteria,
+			"model_provider": cty.NullVal(cty.DynamicPseudoType),
+		}),
+		"artifact": cty.EmptyObjectVal,
+		"retry":    cty.NullVal(cty.DynamicPseudoType),
+	})
+
+	config, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	assert.Equal(t, configpkg.RefExplicitNull, config.SandboxRef.State)
+	assert.Equal(t, configpkg.RefExplicitNull, config.HarnessRef.State)
+	assert.Equal(t, configpkg.RefExplicitNull, config.CollectionModelProviderRef.State)
+	assert.Equal(t, configpkg.RefAddress, config.ModelProviderRef.State)
+	assert.Nil(t, config.Collection)
+	require.NotNil(t, config.QC)
+	assert.Equal(t, configpkg.RefExplicitNull, config.QC.ModelProviderRef.State)
+	require.NotNil(t, config.CollectionQC)
+	assert.Equal(t, configpkg.RefExplicitNull, config.CollectionQC.ModelProviderRef.State)
+
+	effectiveQC, err := config.EffectiveQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Empty(t, effectiveQC.ModelProviderAddr)
+	assertNoProviderReference(t, effectiveQC.ModelProvider)
+
+	effectiveCollectionQC, err := config.EffectiveCollectionQC(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Empty(t, effectiveCollectionQC.ModelProviderAddr)
+	assertNoProviderReference(t, effectiveCollectionQC.ModelProvider)
+
+	effectiveCollection, err := config.EffectiveCollection(provider.DefaultRetryPolicy())
+	require.NoError(t, err)
+	assert.Empty(t, effectiveCollection.ModelProviderAddr)
+	assertNoProviderReference(t, effectiveCollection.ModelProvider)
+
+	planned, err := researchspec.PlanDynamicTasks(cty.TupleVal([]cty.Value{task}))
+	require.NoError(t, err)
+	plannedTask := planned.Index(cty.NumberIntVal(0))
+	assert.True(t, plannedTask.GetAttr("sandbox").IsNull())
+	assert.True(t, plannedTask.GetAttr("harness").IsNull())
+	assert.True(t, plannedTask.GetAttr("collection").IsNull())
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockSerializesV2FieldsInDeferredExpression(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+sandbox "docker" {
+  runtime = "docker"
+  image   = "alpine:3"
+}
+harness "copilot" {}
+model_provider "collection" {
+  type     = "openai"
+  endpoint = "https://collection.example.test"
+}
+fixture_tool "finish" {}
+
+research "static" "source" {
+  model             = "model"
+  system_prompt     = "source"
+  terminate_tool_id = fixture_tool.finish.id
+}
+
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "summary"
+  prompt        = research.static.source.result
+
+  sandbox = sandbox.docker
+  harness = harness.copilot
+  collection {
+    harness        = harness.copilot
+    model_provider = model_provider.collection
+    model          = "collection-model"
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	value := config.EvalContext().Variables["research"].GetAttr("static").GetAttr("summary")
+	assertReference(t, value.GetAttr("sandbox"), "sandbox.docker", "sandbox")
+	assertReference(t, value.GetAttr("harness"), "harness.copilot", "harness")
+	collection := value.GetAttr("collection")
+	require.Equal(t, 1, collection.LengthInt())
+	entry := collection.Index(cty.NumberIntVal(0))
+	assertReference(t, entry.GetAttr("harness"), "harness.copilot", "harness")
+	assertReference(t, entry.GetAttr("model_provider"), "model_provider.collection", "provider")
+	assert.Equal(t, "collection-model", entry.GetAttr("model").AsString())
+}
+
+func TestEffectivePhaseProgrammaticRefFallback(t *testing.T) {
+	t.Parallel()
+
+	criteria := cty.MapVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")})
+	base := func() researchspec.Config {
+		return researchspec.Config{
+			Model:               "research-model",
+			SystemPrompt:        "Research carefully.",
+			CollectionBatchSize: researchspec.DefaultCollectionBatchSize,
+			QC:                  &researchspec.QCConfig{Criteria: criteria},
+		}
+	}
+
+	t.Run("infers refs from cty values when Ref fields are unset", func(t *testing.T) {
+		t.Parallel()
+		config := base()
+		config.ModelProvider = referenceValue("model_provider.research", "provider")
+		config.CollectionModelProvider = referenceValue("model_provider.collection", "provider")
+
+		effectiveQC, err := config.EffectiveQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, "model_provider.research", effectiveQC.ModelProviderAddr)
+		assertReference(t, effectiveQC.ModelProvider, "model_provider.research", "provider")
+
+		effectiveCollection, err := config.EffectiveCollection(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, "model_provider.collection", effectiveCollection.ModelProviderAddr)
+		assertReference(t, effectiveCollection.ModelProvider, "model_provider.collection", "provider")
+	})
+
+	t.Run("infers explicit null from cty null value when Ref field is unset", func(t *testing.T) {
+		t.Parallel()
+		config := base()
+		config.ModelProvider = cty.NullVal(cty.EmptyObject)
+
+		effectiveQC, err := config.EffectiveQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Empty(t, effectiveQC.ModelProviderAddr)
+		assertNoProviderReference(t, effectiveQC.ModelProvider)
+	})
+
+	t.Run("resolves ref-only harness and provider addresses", func(t *testing.T) {
+		t.Parallel()
+		config := base()
+		config.HarnessRef = configpkg.OptionalRef{State: configpkg.RefAddress, Address: "harness.refonly"}
+		config.ModelProviderRef = configpkg.OptionalRef{State: configpkg.RefAddress, Address: "model_provider.refonly"}
+
+		effectiveQC, err := config.EffectiveQC(provider.DefaultRetryPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, "harness.refonly", effectiveQC.HarnessAddr)
+		assert.Equal(t, "model_provider.refonly", effectiveQC.ModelProviderAddr)
+		assertReference(t, effectiveQC.ModelProvider, "model_provider.refonly", "provider")
+	})
 }

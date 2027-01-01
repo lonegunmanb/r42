@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
+	r42config "github.com/lonegunmanb/r42/internal/config"
 	"github.com/lonegunmanb/r42/internal/debuglog"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -149,7 +150,7 @@ func DecodeDynamicTask(value cty.Value) (Config, error) {
 		return Config{}, fmt.Errorf("task must be an object")
 	}
 
-	block := &ResearchBlock{ModelProvider: cty.NilVal}
+	block := &ResearchBlock{ModelProvider: cty.NilVal, Sandbox: cty.NilVal, Harness: cty.NilVal}
 	var err error
 	phaseMode, err := dynamicOptionalString(unmarked, "phase_mode")
 	if err != nil {
@@ -159,6 +160,12 @@ func DecodeDynamicTask(value cty.Value) (Config, error) {
 		block.PhaseMode = PhaseMode(*phaseMode)
 	}
 	if block.ModelProvider, err = dynamicOptionalValue(unmarked, "model_provider"); err != nil {
+		return Config{}, err
+	}
+	if block.Sandbox, err = dynamicOptionalValue(unmarked, "sandbox"); err != nil {
+		return Config{}, err
+	}
+	if block.Harness, err = dynamicOptionalValue(unmarked, "harness"); err != nil {
 		return Config{}, err
 	}
 	if block.Model, err = dynamicRequiredString(unmarked, "model"); err != nil {
@@ -234,6 +241,9 @@ func DecodeDynamicTask(value cty.Value) (Config, error) {
 		return Config{}, err
 	}
 	if block.QCBlocks, err = dynamicQCBlocks(unmarked); err != nil {
+		return Config{}, err
+	}
+	if block.CollectionBlocks, err = dynamicCollectionBlocks(unmarked); err != nil {
 		return Config{}, err
 	}
 	if block.CollectionModelProvider, err = dynamicOptionalValue(unmarked, "collection_model_provider"); err != nil {
@@ -418,7 +428,7 @@ func dynamicValidations(object cty.Value) ([]corespec.Condition, error) {
 
 func dynamicOptionalValue(object cty.Value, name string) (cty.Value, error) {
 	value, ok := dynamicAttribute(object, name)
-	if !ok || value.IsNull() {
+	if !ok {
 		return cty.NilVal, nil
 	}
 	return value, nil
@@ -626,12 +636,23 @@ func dynamicQCBlocks(object cty.Value) ([]QCBlock, error) {
 	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
 		return nil, fmt.Errorf("qc must be an object")
 	}
+	if err := validateDynamicSubBlockAttributes(unmarked, "qc", map[string]struct{}{
+		"criteria": {}, "model_provider": {}, "harness": {}, "model": {}, "reasoning_effort": {},
+		"tool_ids": {}, "tool_call_quota": {}, "allowed_tools": {}, "disallowed_tools": {},
+		"skill_directories": {}, "skills": {}, "disabled_skills": {}, "permission": {},
+		"max_qc_rounds": {}, "retry": {},
+	}); err != nil {
+		return nil, err
+	}
 	criteria, ok := dynamicAttribute(unmarked, "criteria")
 	if !ok {
 		return nil, fmt.Errorf("qc criteria is required")
 	}
-	block := QCBlock{Criteria: criteria, ModelProvider: cty.NilVal}
+	block := QCBlock{Criteria: criteria, Harness: cty.NilVal, ModelProvider: cty.NilVal}
 	var err error
+	if block.Harness, err = dynamicOptionalValue(unmarked, "harness"); err != nil {
+		return nil, err
+	}
 	if block.ModelProvider, err = dynamicOptionalValue(unmarked, "model_provider"); err != nil {
 		return nil, err
 	}
@@ -688,8 +709,17 @@ func dynamicCollectionQCBlocks(object cty.Value) ([]CollectionQCBlock, error) {
 	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
 		return nil, fmt.Errorf("collection_qc must be an object")
 	}
-	block := CollectionQCBlock{ModelProvider: cty.NilVal}
+	if err := validateDynamicSubBlockAttributes(unmarked, "collection_qc", map[string]struct{}{
+		"criteria": {}, "model_provider": {}, "harness": {}, "model": {}, "reasoning_effort": {},
+		"permission": {}, "retry": {},
+	}); err != nil {
+		return nil, err
+	}
+	block := CollectionQCBlock{Harness: cty.NilVal, ModelProvider: cty.NilVal}
 	var err error
+	if block.Harness, err = dynamicOptionalValue(unmarked, "harness"); err != nil {
+		return nil, err
+	}
 	if block.ModelProvider, err = dynamicOptionalValue(unmarked, "model_provider"); err != nil {
 		return nil, err
 	}
@@ -714,6 +744,43 @@ func dynamicCollectionQCBlocks(object cty.Value) ([]CollectionQCBlock, error) {
 		return nil, err
 	}
 	return []CollectionQCBlock{block}, nil
+}
+
+func dynamicCollectionBlocks(object cty.Value) ([]CollectionBlock, error) {
+	value, ok := dynamicAttribute(object, "collection")
+	if !ok || value.IsNull() {
+		return nil, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return nil, fmt.Errorf("collection must be an object")
+	}
+	if err := validateDynamicSubBlockAttributes(unmarked, "collection", map[string]struct{}{
+		"harness": {}, "model_provider": {}, "model": {},
+	}); err != nil {
+		return nil, err
+	}
+	block := CollectionBlock{Harness: cty.NilVal, ModelProvider: cty.NilVal}
+	var err error
+	if block.Harness, err = dynamicOptionalValue(unmarked, "harness"); err != nil {
+		return nil, err
+	}
+	if block.ModelProvider, err = dynamicOptionalValue(unmarked, "model_provider"); err != nil {
+		return nil, err
+	}
+	if block.Model, err = dynamicOptionalString(unmarked, "model"); err != nil {
+		return nil, fmt.Errorf("collection %w", err)
+	}
+	return []CollectionBlock{block}, nil
+}
+
+func validateDynamicSubBlockAttributes(object cty.Value, scope string, allowed map[string]struct{}) error {
+	for _, name := range slices.Sorted(maps.Keys(object.AsValueMap())) {
+		if _, ok := allowed[name]; !ok {
+			return fmt.Errorf("%s contains unsupported attribute %q", scope, name)
+		}
+	}
+	return nil
 }
 
 func dynamicOptionalBool(object cty.Value, name string) (bool, error) {
@@ -746,10 +813,56 @@ func plannedDynamicTaskValue(task cty.Value, config Config) cty.Value {
 	values["phase_mode"] = cty.StringVal(string(config.EffectivePhaseMode()))
 	values["final_qc_strictness"] = cty.StringVal(defaultFinalQCStrictness(config.FinalQCStrictness))
 	values["artifact"] = ArtifactsValue(config.Artifacts, nil)
+	values["sandbox"] = dynamicRefOutputValue(task, "sandbox", config.SandboxRef)
+	values["harness"] = dynamicRefOutputValue(task, "harness", config.HarnessRef)
+	if config.Collection != nil {
+		values["collection"] = collectionConfigObject(config.Collection)
+	} else {
+		values["collection"] = cty.NullVal(cty.EmptyObject)
+	}
 	if config.TerminateToolID != nil {
 		values["result"] = cty.UnknownVal(cty.String)
 	}
 	return cty.ObjectVal(values).WithMarks(marks)
+}
+
+func dynamicRefOutputValue(task cty.Value, name string, ref r42config.OptionalRef) cty.Value {
+	value, ok := dynamicAttribute(task, name)
+	if !ok {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	effective := effectiveOptionalRef(value, ref)
+	if effective.State != r42config.RefAddress {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	return value
+}
+
+func collectionConfigObject(collection *CollectionConfig) cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"harness":        refObjectValue(collection.Harness, collection.HarnessRef),
+		"model_provider": refObjectValue(collection.ModelProvider, collection.ModelProviderRef),
+		"model":          optionalStringValue(collection.Model),
+	})
+}
+
+func refObjectValue(value cty.Value, ref r42config.OptionalRef) cty.Value {
+	effective := effectiveOptionalRef(value, ref)
+	if effective.State != r42config.RefAddress {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	return value
 }
 
 func dynamicTaskValueWithProfile(task cty.Value) cty.Value {
@@ -818,6 +931,17 @@ func dynamicTaskOutputType(taskType cty.Type, hasTerminatingToolUse bool) cty.Ty
 	}
 	attributes["collection_batch_size"] = cty.Number
 	attributes["max_collection_rounds"] = cty.Number
+	if _, exists := attributes["sandbox"]; !exists {
+		attributes["sandbox"] = cty.EmptyObject
+	}
+	if _, exists := attributes["harness"]; !exists {
+		attributes["harness"] = cty.EmptyObject
+	}
+	if _, exists := attributes["collection"]; exists {
+		attributes["collection"] = collectionBlockType()
+	} else {
+		attributes["collection"] = cty.EmptyObject
+	}
 	if _, exists := attributes["collection_qc"]; exists {
 		attributes["collection_qc"] = collectionQCBlockType()
 	}

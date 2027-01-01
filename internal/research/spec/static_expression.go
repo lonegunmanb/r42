@@ -16,7 +16,8 @@ import (
 )
 
 var researchAttributeNames = map[string]struct{}{
-	"phase_mode":     {},
+	"phase_mode": {},
+	"sandbox":    {}, "harness": {},
 	"model_provider": {}, "model": {}, "profile": {}, "reasoning_effort": {}, "system_prompt": {}, "prompt": {}, "final_qc_strictness": {},
 	"tool_ids": {}, "tool_call_quota": {}, "terminate_tool_id": {}, "allowed_tools": {},
 	"disallowed_tools": {}, "skill_directories": {}, "skills": {}, "disabled_skills": {},
@@ -208,6 +209,7 @@ func staticResearchTaskExpression(block *golden.HclBlock) (string, error) {
 	retryBlocks := nestedBlocks(block, "retry")
 	qcBlocks := nestedBlocks(block, "qc")
 	collectionQCBlocks := nestedBlocks(block, "collection_qc")
+	collectionBlocks := nestedBlocks(block, "collection")
 	starlarkBlocks := nestedBlocks(block, "starlark")
 	if len(retryBlocks) > 1 {
 		return "", fmt.Errorf("research supports at most one retry block")
@@ -218,12 +220,15 @@ func staticResearchTaskExpression(block *golden.HclBlock) (string, error) {
 	if len(collectionQCBlocks) > 1 {
 		return "", fmt.Errorf("research supports at most one collection_qc block")
 	}
+	if len(collectionBlocks) > 1 {
+		return "", fmt.Errorf("research supports at most one collection block")
+	}
 	if len(starlarkBlocks) > 1 {
 		return "", fmt.Errorf("research supports at most one starlark block")
 	}
 	for _, nested := range block.NestedBlocks() {
 		if nested.Type == "retry" || nested.Type == "artifact" || nested.Type == "import_artifact" || nested.Type == "qc" ||
-			nested.Type == "collection_qc" || nested.Type == "starlark" || nested.Type == "tool_use" || golden.MetaNestedBlockNames.Contains(nested.Type) {
+			nested.Type == "collection_qc" || nested.Type == "collection" || nested.Type == "starlark" || nested.Type == "tool_use" || golden.MetaNestedBlockNames.Contains(nested.Type) {
 			continue
 		}
 		return "", fmt.Errorf("unsupported block type %q in research block", nested.Type)
@@ -290,6 +295,14 @@ func staticResearchTaskExpression(block *golden.HclBlock) (string, error) {
 		result.WriteString("null\n")
 	} else {
 		if err := writeCollectionQCObject(&result, collectionQCBlocks[0]); err != nil {
+			return "", err
+		}
+	}
+	result.WriteString("collection = ")
+	if len(collectionBlocks) == 0 {
+		result.WriteString("null\n")
+	} else {
+		if err := writeCollectionObject(&result, collectionBlocks[0]); err != nil {
 			return "", err
 		}
 	}
@@ -384,6 +397,19 @@ func writeCollectionQCObject(result *strings.Builder, block *golden.HclBlock) er
 	return nil
 }
 
+func writeCollectionObject(result *strings.Builder, block *golden.HclBlock) error {
+	for _, nested := range block.NestedBlocks() {
+		if golden.MetaNestedBlockNames.Contains(nested.Type) {
+			continue
+		}
+		return fmt.Errorf("unsupported block type %q in collection block", nested.Type)
+	}
+	result.WriteString("{\n")
+	writeExpressionAttributes(result, block.Attributes(), nil)
+	result.WriteString("}\n")
+	return nil
+}
+
 func writeObject(result *strings.Builder, block *golden.HclBlock, defaults map[string]string) {
 	result.WriteString("{\n")
 	for _, name := range sortedKeys(defaults) {
@@ -425,6 +451,8 @@ func sortedKeys[T any](values map[string]T) []string {
 func deferredStaticResearchValues(task cty.Value) map[string]cty.Value {
 	values := map[string]cty.Value{
 		"phase_mode":     cty.StringVal(string(PhaseModeFull)),
+		"sandbox":        cty.NullVal(cty.EmptyObject),
+		"harness":        cty.NullVal(cty.EmptyObject),
 		"model_provider": cty.NullVal(cty.EmptyObject), "profile": cty.UnknownVal(cty.String),
 		"reasoning_effort":    cty.NullVal(cty.String),
 		"final_qc_strictness": cty.StringVal(DefaultFinalQCStrictness),
@@ -449,6 +477,7 @@ func deferredStaticResearchValues(task cty.Value) map[string]cty.Value {
 		"collection_batch_size":               cty.NumberIntVal(DefaultCollectionBatchSize),
 		"max_collection_rounds":               cty.NullVal(cty.Number),
 		"collection_qc":                       cty.EmptyTupleVal,
+		"collection":                          cty.EmptyTupleVal,
 		"starlark":                            cty.EmptyTupleVal,
 	}
 	if task.IsKnown() && task.Type().IsObjectType() {
@@ -460,7 +489,7 @@ func deferredStaticResearchValues(task cty.Value) map[string]cty.Value {
 				// Imports authorize runtime access but are not an output value.
 			case "tool_use":
 				values["tool_use"] = toolUseListValue(value)
-			case "retry", "qc", "collection_qc", "starlark":
+			case "retry", "qc", "collection_qc", "collection", "starlark":
 				if !value.IsNull() {
 					values[name] = cty.TupleVal([]cty.Value{value})
 				}

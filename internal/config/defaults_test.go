@@ -240,7 +240,7 @@ func TestResolvePhaseOverride(t *testing.T) {
 		{
 			name: "harness and model override parent",
 			override: config.PhaseOverrideRefs{
-				Harness: "harness.override",
+				Harness: config.OptionalRef{State: config.RefAddress, Address: "harness.override"},
 				Model:   "model-override",
 			},
 			want: config.ResolvedPhaseRefs{
@@ -250,10 +250,28 @@ func TestResolvePhaseOverride(t *testing.T) {
 			},
 		},
 		{
-			name: "empty harness and model keep parent values",
+			name: "unset harness and model keep parent values",
 			override: config.PhaseOverrideRefs{
-				Harness: "",
+				Harness: config.OptionalRef{State: config.RefUnset},
 				Model:   "",
+			},
+			want: parent,
+		},
+		{
+			name: "explicit null clears harness",
+			override: config.PhaseOverrideRefs{
+				Harness: config.OptionalRef{State: config.RefExplicitNull},
+			},
+			want: config.ResolvedPhaseRefs{
+				HarnessAddr:       "",
+				ModelProviderAddr: "model_provider.research",
+				Model:             "model-research",
+			},
+		},
+		{
+			name: "unset harness ignores stray address",
+			override: config.PhaseOverrideRefs{
+				Harness: config.OptionalRef{State: config.RefUnset, Address: "harness.stray"},
 			},
 			want: parent,
 		},
@@ -411,7 +429,9 @@ func TestExecutionDefaults_Adversarial(t *testing.T) {
 			Model:             "model-collection",
 		}, collection)
 
-		collectionQC := config.ResolvePhaseOverride(collection, config.PhaseOverrideRefs{Harness: "harness.collection-qc"})
+		collectionQC := config.ResolvePhaseOverride(collection, config.PhaseOverrideRefs{
+			Harness: config.OptionalRef{State: config.RefAddress, Address: "harness.collection-qc"},
+		})
 		assert.Equal(t, config.ResolvedPhaseRefs{
 			HarnessAddr:       "harness.collection-qc",
 			ModelProviderAddr: "model_provider.research",
