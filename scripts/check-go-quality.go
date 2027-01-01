@@ -196,7 +196,7 @@ func parseOptions(args, env []string) (options, error) {
 	fs.BoolVar(&opts.forceTLA, "force-tla", opts.forceTLA, "ignore proofs.lock.json cache")
 	fs.BoolVar(&opts.allTLA, "all-tla", opts.allTLA, "force TLA+ verification")
 	fs.BoolVar(&opts.withIntegration, "with-integration", opts.withIntegration, "also run go test -tags=integration")
-	fs.BoolVar(&opts.enforcePendingImpl, "enforce-pending-impl", opts.enforcePendingImpl, "reject PENDING_IMPL markers and skipped tests")
+	fs.BoolVar(&opts.enforcePendingImpl, "enforce-pending-impl", opts.enforcePendingImpl, "reject PENDING_IMPL markers and skips without platform/environment justification")
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -560,13 +560,14 @@ func runOverlapChecks(repoRoot string, targets []string, opts options, env []str
 	}
 
 	plan := qualityscope.PlanOverlapChecks(fileExists(hookspurityMainPath))
-	tasks := []func() taskResult{
-		func() taskResult {
-			return runTask("go test", func() (string, error) {
-				return runTests(targets, opts, env)
-			})
-		},
+	// Run the test pass before the CPU-heavy analyzers: overlapping them
+	// starves millisecond-scale stall-watchdog tests under full-suite -race load.
+	results := []taskResult{
+		runTask("go test", func() (string, error) {
+			return runTests(targets, opts, env)
+		}),
 	}
+	var tasks []func() taskResult
 	if plan.Deadcode {
 		tasks = append(tasks, func() taskResult {
 			return runTask("deadcode", func() (string, error) {
@@ -587,16 +588,17 @@ func runOverlapChecks(repoRoot string, targets []string, opts options, env []str
 		})
 	}
 
-	results := make([]taskResult, len(tasks))
+	analysisResults := make([]taskResult, len(tasks))
 	var wg sync.WaitGroup
 	for index, task := range tasks {
 		wg.Add(1)
 		go func(index int, task func() taskResult) {
 			defer wg.Done()
-			results[index] = task()
+			analysisResults[index] = task()
 		}(index, task)
 	}
 	wg.Wait()
+	results = append(results, analysisResults...)
 
 	var errs []error
 	for _, result := range results {
@@ -767,7 +769,12 @@ func runTestPass(
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("%s: start go test: %w", pass.label, err)
 	}
-	summary, parseErr := slowtest.ParseJSON(stdout)
+	var transcript bytes.Buffer
+	output := io.Reader(stdout)
+	if rejectSkips {
+		output = io.TeeReader(stdout, &transcript)
+	}
+	summary, parseErr := slowtest.ParseJSON(output)
 	if parseErr != nil {
 		_, _ = io.Copy(io.Discard, stdout)
 	}
@@ -779,7 +786,14 @@ func runTestPass(
 		return "", testFailure(pass.label, waitErr, summary, stderr.String())
 	}
 	if rejectSkips && len(summary.SkippedTests) > 0 {
-		return "", fmt.Errorf("%s: unexpected skipped test(s) under -enforce-pending-impl:\n  %s", pass.label, strings.Join(summary.SkippedTests, "\n  "))
+		reasons, skipErr := qualityscope.CollectSkipReasons(bytes.NewReader(transcript.Bytes()))
+		if skipErr != nil {
+			return "", fmt.Errorf("%s: inspect skipped tests: %w", pass.label, skipErr)
+		}
+		unexpected := qualityscope.UnexpectedSkips(summary.SkippedTests, reasons)
+		if len(unexpected) > 0 {
+			return "", fmt.Errorf("%s: unexpected skipped test(s) under -enforce-pending-impl:\n  %s", pass.label, strings.Join(unexpected, "\n  "))
+		}
 	}
 	report := slowtest.Evaluate(summary.Timings, budget, allowlist)
 	if len(report.Violations) > 0 {

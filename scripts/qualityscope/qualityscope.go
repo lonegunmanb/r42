@@ -39,7 +39,7 @@ type PackageMeta struct {
 	XTestImports []string
 }
 
-// OverlapChecks configures whole-program analyzers executed concurrently with go test.
+// OverlapChecks configures whole-program analyzers scheduled by the quality gate.
 type OverlapChecks struct {
 	Deadcode    bool
 	HooksPurity bool
