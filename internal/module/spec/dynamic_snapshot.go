@@ -34,19 +34,20 @@ type DynamicResearchPlan struct {
 }
 
 type dynamicResearchSnapshot struct {
-	Expression          string                       `json:"expression"`
-	ModuleScope         string                       `json:"module_scope,omitempty"`
-	Providers           map[string]*providerSnapshot `json:"providers,omitempty"`
-	RootProviders       map[string]*providerSnapshot `json:"root_providers,omitempty"`
-	RootDefaultsCatalog *config.RootDefaultsCatalog  `json:"root_defaults_catalog,omitempty"`
-	Sandboxes           map[string]sandbox.Spec      `json:"sandboxes,omitempty"`
-	RootSandboxes       map[string]sandbox.Spec      `json:"root_sandboxes,omitempty"`
-	Harnesses           map[string]harness.Spec      `json:"harnesses,omitempty"`
-	RootHarnesses       map[string]harness.Spec      `json:"root_harnesses,omitempty"`
-	Serial              bool                         `json:"serial,omitempty"`
-	Tasks               *dynamicTasksSnapshot        `json:"tasks,omitempty"`
-	MCPTools            mcp.ToolRegistry             `json:"mcp_tools,omitempty"`
-	MCPResources        mcp.ResourceRegistry         `json:"mcp_resources,omitempty"`
+	Expression              string                                         `json:"expression"`
+	ModuleScope             string                                         `json:"module_scope,omitempty"`
+	Providers               map[string]*providerSnapshot                   `json:"providers,omitempty"`
+	RootProviders           map[string]*providerSnapshot                   `json:"root_providers,omitempty"`
+	RootDefaultsCatalog     *config.RootDefaultsCatalog                    `json:"root_defaults_catalog,omitempty"`
+	Sandboxes               map[string]sandbox.Spec                        `json:"sandboxes,omitempty"`
+	RootSandboxes           map[string]sandbox.Spec                        `json:"root_sandboxes,omitempty"`
+	Harnesses               map[string]harness.Spec                        `json:"harnesses,omitempty"`
+	RootHarnesses           map[string]harness.Spec                        `json:"root_harnesses,omitempty"`
+	Serial                  bool                                           `json:"serial,omitempty"`
+	Tasks                   *dynamicTasksSnapshot                          `json:"tasks,omitempty"`
+	ReviseTriageProjections []*researchspec.ReviseTriageProviderProjection `json:"revise_triage_projections,omitempty"`
+	MCPTools                mcp.ToolRegistry                               `json:"mcp_tools,omitempty"`
+	MCPResources            mcp.ResourceRegistry                           `json:"mcp_resources,omitempty"`
 }
 
 type dynamicTasksSnapshot struct {
@@ -72,6 +73,7 @@ func EncodeDynamicResearchPlan(
 		return cty.NilVal, err
 	}
 	sensitive = sensitive || harnessTableSensitive(HarnessSensitivity(planning))
+	sensitive = sensitive || corespec.IsSensitive(block.Tasks)
 	mcpTools := BuildMCPToolRegistry(planning)
 	if block.Tasks.IsWhollyKnown() {
 		configs, _, decodeErr := researchspec.DecodeDynamicTasks(block.Tasks)
@@ -93,10 +95,18 @@ func EncodeDynamicResearchPlan(
 			taskSnapshot = &dynamicTasksSnapshot{Type: typeJSON, Value: valueJSON}
 		}
 	}
+	var projections []*researchspec.ReviseTriageProviderProjection
+	if !block.Tasks.IsWhollyKnown() {
+		projections, err = researchspec.ExtractDynamicReviseTriageProjections(block.Tasks)
+		if err != nil {
+			return cty.NilVal, err
+		}
+	}
 	encoded, err := json.Marshal(dynamicResearchSnapshot{
 		Expression: expression, ModuleScope: moduleScope, Providers: providers,
 		Sandboxes: snapshotSandboxes(planning), Harnesses: snapshotHarnesses(planning),
 		Serial: block.Serial, Tasks: taskSnapshot, MCPTools: mcpTools, MCPResources: BuildMCPResourceRegistry(planning),
+		ReviseTriageProjections: projections,
 	})
 	if err != nil {
 		return cty.NilVal, fmt.Errorf("encode dynamic research plan: %w", err)
@@ -112,14 +122,14 @@ func EncodeDynamicResearchPlan(
 }
 
 func DecodeDynamicResearchPlan(value cty.Value) (DynamicResearchPlan, error) {
-	snapshot, _, err := decodeDynamicResearchSnapshot(value)
+	snapshot, sensitive, err := decodeDynamicResearchSnapshot(value)
 	if err != nil {
 		return DynamicResearchPlan{}, err
 	}
-	return dynamicResearchPlanFromSnapshot(snapshot)
+	return dynamicResearchPlanFromSnapshot(snapshot, sensitive)
 }
 
-func dynamicResearchPlanFromSnapshot(snapshot dynamicResearchSnapshot) (DynamicResearchPlan, error) {
+func dynamicResearchPlanFromSnapshot(snapshot dynamicResearchSnapshot, sensitive bool) (DynamicResearchPlan, error) {
 	result := DynamicResearchPlan{
 		Expression:          snapshot.Expression,
 		ModuleScope:         snapshot.ModuleScope,
@@ -142,6 +152,9 @@ func dynamicResearchPlanFromSnapshot(snapshot dynamicResearchSnapshot) (DynamicR
 		tasks, err := ctyjson.Unmarshal(snapshot.Tasks.Value, taskType)
 		if err != nil {
 			return DynamicResearchPlan{}, fmt.Errorf("decode dynamic research tasks: %w", err)
+		}
+		if sensitive {
+			tasks = corespec.MarkSensitive(tasks)
 		}
 		result.Tasks = tasks
 	}
@@ -192,7 +205,7 @@ func FinalizeDynamicResearchSnapshot(value cty.Value, root RootExecutionSnapshot
 	snapshot.Harnesses = mergeHarnessSpecs(rootHarnesses, snapshot.Harnesses)
 	sensitive = sensitive || providerSensitive || rootProviderSensitive ||
 		harnessTableSensitive(root.SensitiveHarnesses)
-	plan, err := dynamicResearchPlanFromSnapshot(snapshot)
+	plan, err := dynamicResearchPlanFromSnapshot(snapshot, sensitive)
 	if err != nil {
 		return cty.NilVal, err
 	}
@@ -205,6 +218,16 @@ func FinalizeDynamicResearchSnapshot(value cty.Value, root RootExecutionSnapshot
 			if _, resolveErr := plan.Resolve(configValue); resolveErr != nil {
 				return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, resolveErr)
 			}
+		}
+	}
+	for index, projection := range snapshot.ReviseTriageProjections {
+		if projection == nil {
+			continue
+		}
+		if _, resolveErr := resolveReviseTriageProjection(
+			projection, catalog, plan.Providers, plan.RootProviders, plan.ModuleScope,
+		); resolveErr != nil {
+			return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, resolveErr)
 		}
 	}
 	encoded, err := json.Marshal(snapshot)

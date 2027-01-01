@@ -1,6 +1,7 @@
 package spec_test
 
 import (
+	"fmt"
 	"math"
 	"path/filepath"
 	"sync"
@@ -3166,4 +3167,1067 @@ func TestEffectivePhaseProgrammaticRefFallback(t *testing.T) {
 		assert.Equal(t, "model_provider.refonly", effectiveQC.ModelProviderAddr)
 		assertReference(t, effectiveQC.ModelProvider, "model_provider.refonly", "provider")
 	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockReviseTriageStaticContract(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+
+	t.Run("omitted block disables revise triage", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.NotNil(t, planned.QC)
+		assert.Nil(t, planned.QC.ReviseTriage)
+	})
+
+	t.Run("present block applies defaults and explicit values", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      model_provider    = model_provider.fast
+      model             = "deepseek-v4.1-flash"
+      reasoning_effort  = "low"
+      timeout           = "5500ms"
+      max_output_tokens = 1024
+    }
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.NotNil(t, planned.QC)
+		triage := planned.QC.ReviseTriage
+		require.NotNil(t, triage)
+		assert.Equal(t, configpkg.RefAddress, triage.ModelProviderRef.State)
+		assert.Equal(t, "model_provider.fast", triage.ModelProviderRef.Address)
+		require.NotNil(t, triage.Model)
+		assert.Equal(t, "deepseek-v4.1-flash", *triage.Model)
+		require.NotNil(t, triage.ReasoningEffort)
+		assert.Equal(t, "low", *triage.ReasoningEffort)
+		assert.Equal(t, 5500*time.Millisecond, triage.Timeout)
+		assert.Equal(t, 1024, triage.MaxOutputTokens)
+	})
+
+	t.Run("empty block uses defaults", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria      = { accuracy = "be accurate" }
+    reasoning_effort = "high"
+    revise_triage {}
+  }
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.NotNil(t, planned.QC)
+		triage := planned.QC.ReviseTriage
+		require.NotNil(t, triage)
+		assert.Equal(t, configpkg.RefUnset, triage.ModelProviderRef.State)
+		assert.Nil(t, triage.Model)
+		assert.Nil(t, triage.ReasoningEffort, "revise_triage reasoning_effort must not inherit qc reasoning_effort")
+		assert.Equal(t, 60*time.Second, triage.Timeout)
+		assert.Equal(t, 2048, triage.MaxOutputTokens)
+	})
+
+	t.Run("enabled attribute is rejected before decode", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      enabled = true
+    }
+  }
+}
+`)
+		require.ErrorContains(t, config.RunPlan(), "revise_triage does not support enabled; omit the block to disable")
+	})
+
+	t.Run("multiple revise_triage blocks are rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {}
+    revise_triage {}
+  }
+}
+`)
+		require.ErrorContains(t, config.RunPlan(), "revise_triage")
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockQCValidatesRetryAndReviseTriageSiblings(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    retry {}
+    revise_triage {
+      model = 123
+    }
+  }
+}
+`)
+	require.ErrorContains(t, config.RunPlan(), "qc revise_triage model must be a string")
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockDynamicReviseTriage(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+
+	t.Run("dynamic block enable condition", func(t *testing.T) {
+		disabled := parseResearchConfig(t, `
+locals { enabled = [] }
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    dynamic "revise_triage" {
+      for_each = local.enabled
+      content {}
+    }
+  }
+}
+`)
+		require.NoError(t, disabled.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](disabled)[0].ResearchConfig()
+		require.NotNil(t, planned.QC)
+		assert.Nil(t, planned.QC.ReviseTriage)
+
+		enabled := parseResearchConfig(t, `
+locals { enabled = ["on"] }
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    dynamic "revise_triage" {
+      for_each = local.enabled
+      content {}
+    }
+  }
+}
+`)
+		require.NoError(t, enabled.RunPlan())
+		plannedEnabled := golden.Blocks[*researchspec.ResearchBlock](enabled)[0].ResearchConfig()
+		require.NotNil(t, plannedEnabled.QC)
+		require.NotNil(t, plannedEnabled.QC.ReviseTriage)
+		assert.Equal(t, 60*time.Second, plannedEnabled.QC.ReviseTriage.Timeout)
+	})
+
+	t.Run("enabled inside dynamic block is rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+locals { enabled = ["on"] }
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    dynamic "revise_triage" {
+      for_each = local.enabled
+      content {
+        enabled = true
+      }
+    }
+  }
+}
+`)
+		require.ErrorContains(t, config.RunPlan(), "revise_triage does not support enabled; omit the block to disable")
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockCollectionQCRejectsReviseTriage(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  collection_qc {
+    revise_triage {}
+  }
+}
+`)
+	require.ErrorContains(t, config.RunPlan(), "revise_triage")
+}
+
+func TestDynamicTaskReviseTriageAndCollectionQCRules(t *testing.T) {
+	t.Parallel()
+
+	criteria := cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")})
+	baseTask := func(qc cty.Value) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"model":         cty.StringVal("wire-model"),
+			"system_prompt": cty.StringVal("Research carefully."),
+			"qc":            qc,
+			"artifact":      cty.EmptyObjectVal,
+			"retry":         cty.NullVal(cty.DynamicPseudoType),
+		})
+	}
+
+	t.Run("revise_triage object decodes with defaults", func(t *testing.T) {
+		t.Parallel()
+		task := baseTask(cty.ObjectVal(map[string]cty.Value{
+			"criteria": cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")}),
+			"revise_triage": cty.ObjectVal(map[string]cty.Value{
+				"model":             cty.StringVal("triage-model"),
+				"max_output_tokens": cty.NumberIntVal(512),
+				"timeout":           cty.StringVal("5500ms"),
+			}),
+		}))
+		config, err := researchspec.DecodeDynamicTask(task)
+		require.NoError(t, err)
+		require.NotNil(t, config.QC)
+		triage := config.QC.ReviseTriage
+		require.NotNil(t, triage)
+		require.NotNil(t, triage.Model)
+		assert.Equal(t, "triage-model", *triage.Model)
+		assert.Equal(t, 5500*time.Millisecond, triage.Timeout)
+		assert.Equal(t, 512, triage.MaxOutputTokens)
+	})
+
+	t.Run("null revise_triage disables", func(t *testing.T) {
+		t.Parallel()
+		task := baseTask(cty.ObjectVal(map[string]cty.Value{
+			"criteria":      criteria,
+			"revise_triage": cty.NullVal(cty.DynamicPseudoType),
+		}))
+		config, err := researchspec.DecodeDynamicTask(task)
+		require.NoError(t, err)
+		require.NotNil(t, config.QC)
+		assert.Nil(t, config.QC.ReviseTriage)
+	})
+
+	t.Run("enabled is rejected", func(t *testing.T) {
+		t.Parallel()
+		task := baseTask(cty.ObjectVal(map[string]cty.Value{
+			"criteria": criteria,
+			"revise_triage": cty.ObjectVal(map[string]cty.Value{
+				"enabled": cty.BoolVal(true),
+			}),
+		}))
+		_, err := researchspec.DecodeDynamicTask(task)
+		require.ErrorContains(t, err, "revise_triage does not support enabled")
+	})
+
+	t.Run("collection_qc rejects revise_triage", func(t *testing.T) {
+		t.Parallel()
+		task := cty.ObjectVal(map[string]cty.Value{
+			"model":         cty.StringVal("wire-model"),
+			"system_prompt": cty.StringVal("Research carefully."),
+			"collection_qc": cty.ObjectVal(map[string]cty.Value{
+				"revise_triage": cty.ObjectVal(map[string]cty.Value{}),
+			}),
+			"artifact": cty.EmptyObjectVal,
+			"retry":    cty.NullVal(cty.DynamicPseudoType),
+		})
+		_, err := researchspec.DecodeDynamicTask(task)
+		require.ErrorContains(t, err, "revise_triage")
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockReviseTriagePhase1ProviderRules(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	providerSource := `
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+`
+	tests := []struct {
+		name        string
+		source      string
+		wantErrPart string
+	}{
+		{
+			name: "revise_triage explicit null provider rejected",
+			source: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      model_provider = null
+    }
+  }
+}
+`,
+			wantErrPart: "revise_triage model_provider",
+		},
+		{
+			name: "qc explicit null provider rejected when revise_triage omits provider",
+			source: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria       = { accuracy = "be accurate" }
+    model_provider = null
+    revise_triage {}
+  }
+}
+`,
+			wantErrPart: "revise_triage model_provider",
+		},
+		{
+			name: "research explicit null provider rejected when qc and revise_triage omit provider",
+			source: `
+research "static" "market" {
+  model_provider = null
+  model          = "model"
+  system_prompt  = "Research carefully."
+  qc {
+    criteria      = { accuracy = "be accurate" }
+    revise_triage {}
+  }
+}
+`,
+			wantErrPart: "revise_triage model_provider",
+		},
+		{
+			name: "all three omitted is deferred to phase two",
+			source: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria      = { accuracy = "be accurate" }
+    revise_triage {}
+  }
+}
+`,
+		},
+		{
+			name: "qc explicit null is overridden by revise_triage provider",
+			source: `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria       = { accuracy = "be accurate" }
+    model_provider = null
+    revise_triage {
+      model_provider = model_provider.fast
+    }
+  }
+}
+`,
+		},
+		{
+			name: "research explicit null is overridden by revise_triage provider",
+			source: `
+research "static" "market" {
+  model_provider = null
+  model          = "model"
+  system_prompt  = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      model_provider = model_provider.fast
+    }
+  }
+}
+`,
+		},
+	}
+	for _, tc := range tests {
+		config := parseResearchConfig(t, providerSource+tc.source)
+		err := config.RunPlan()
+		if tc.wantErrPart == "" {
+			require.NoError(t, err)
+			continue
+		}
+		require.ErrorContains(t, err, tc.wantErrPart)
+	}
+}
+
+func TestDynamicTaskReviseTriagePhase1ProviderRules(t *testing.T) {
+	t.Parallel()
+
+	criteria := cty.ObjectVal(map[string]cty.Value{"accuracy": cty.StringVal("be accurate")})
+	base := func(modelProvider, qcProvider cty.Value) cty.Value {
+		values := map[string]cty.Value{
+			"model":         cty.StringVal("wire-model"),
+			"system_prompt": cty.StringVal("Research carefully."),
+			"qc": cty.ObjectVal(map[string]cty.Value{
+				"criteria":       criteria,
+				"model_provider": qcProvider,
+				"revise_triage":  cty.ObjectVal(map[string]cty.Value{}),
+			}),
+			"artifact": cty.EmptyObjectVal,
+			"retry":    cty.NullVal(cty.DynamicPseudoType),
+		}
+		if modelProvider != cty.NilVal {
+			values["model_provider"] = modelProvider
+		}
+		return cty.ObjectVal(values)
+	}
+
+	_, err := researchspec.DecodeDynamicTask(base(cty.NilVal, cty.NullVal(cty.DynamicPseudoType)))
+	require.ErrorContains(t, err, "revise_triage model_provider")
+
+	_, err = researchspec.DecodeDynamicTask(base(cty.NullVal(cty.DynamicPseudoType), cty.NilVal))
+	require.ErrorContains(t, err, "revise_triage model_provider")
+
+	_, err = researchspec.DecodeDynamicTask(base(cty.NilVal, cty.NilVal))
+	require.NoError(t, err)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockReviseTriageBoundaries(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	cases := []struct {
+		name        string
+		attributes  string
+		wantErrPart string
+	}{
+		{name: "timeout minimum accepted", attributes: `timeout = "5s"`},
+		{name: "timeout maximum accepted", attributes: `timeout = "5m"`},
+		{name: "timeout below minimum", attributes: `timeout = "4s"`, wantErrPart: "timeout"},
+		{name: "timeout above maximum", attributes: `timeout = "5m1s"`, wantErrPart: "timeout"},
+		{name: "max_output_tokens minimum accepted", attributes: `max_output_tokens = 256`},
+		{name: "max_output_tokens maximum accepted", attributes: `max_output_tokens = 16384`},
+		{name: "max_output_tokens below minimum", attributes: `max_output_tokens = 255`, wantErrPart: "max_output_tokens"},
+		{name: "max_output_tokens above maximum", attributes: `max_output_tokens = 16385`, wantErrPart: "max_output_tokens"},
+		{name: "invalid reasoning effort", attributes: `reasoning_effort = "extreme"`, wantErrPart: "reasoning_effort"},
+	}
+	for _, tc := range cases {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      `+tc.attributes+`
+    }
+  }
+}
+`)
+		err := config.RunPlan()
+		if tc.wantErrPart == "" {
+			require.NoError(t, err, tc.name)
+			continue
+		}
+		require.ErrorContains(t, err, tc.wantErrPart, tc.name)
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockContextGovernorAttributes(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+
+	t.Run("decodes optional positive values", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model                    = "model"
+  system_prompt            = "Research carefully."
+  context_window           = 128000
+  auto_compact_token_limit = 102400
+  read_only_call_cap       = 12
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		assert.Equal(t, 128000, planned.ContextGovernor.ContextWindow)
+		assert.Equal(t, 102400, planned.ContextGovernor.AutoCompactTokenLimit)
+		assert.Equal(t, 12, planned.ContextGovernor.ReadOnlyCallCap)
+	})
+
+	t.Run("omitted fields remain zero", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		assert.Equal(t, researchspec.ContextGovernorConfig{}, planned.ContextGovernor)
+	})
+
+	t.Run("auto compact must be below context window", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model                    = "model"
+  system_prompt            = "Research carefully."
+  context_window           = 1000
+  auto_compact_token_limit = 1000
+}
+`)
+		require.ErrorContains(t, config.RunPlan(), "auto_compact_token_limit")
+	})
+
+	for _, attribute := range []string{"context_window", "auto_compact_token_limit", "read_only_call_cap"} {
+		for _, value := range []string{"0", "-1"} {
+			config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  `+attribute+` = `+value+`
+}
+`)
+			require.ErrorContains(t, config.RunPlan(), attribute, "%s=%s", attribute, value)
+		}
+	}
+}
+
+func TestConfigProgrammaticContextGovernorValidation(t *testing.T) {
+	t.Parallel()
+
+	base := researchspec.Config{
+		Model:               "model",
+		SystemPrompt:        "Research carefully.",
+		CollectionBatchSize: researchspec.DefaultCollectionBatchSize,
+	}
+	negative := base
+	negative.ContextGovernor = researchspec.ContextGovernorConfig{ContextWindow: -1}
+	require.ErrorContains(t, negative.Validate(), "context_window")
+
+	inverted := base
+	inverted.ContextGovernor = researchspec.ContextGovernorConfig{
+		ContextWindow:         1000,
+		AutoCompactTokenLimit: 1000,
+	}
+	require.ErrorContains(t, inverted.Validate(), "auto_compact_token_limit")
+
+	valid := base
+	valid.ContextGovernor = researchspec.ContextGovernorConfig{
+		ContextWindow:         1000,
+		AutoCompactTokenLimit: 999,
+		ReadOnlyCallCap:       3,
+	}
+	require.NoError(t, valid.Validate())
+
+	omitted := base
+	omitted.ContextGovernor = researchspec.ContextGovernorConfig{AutoCompactTokenLimit: 999}
+	require.NoError(t, omitted.Validate())
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockTolerationsDecoding(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+
+	t.Run("heterogeneous tuple decodes Equal and Exists", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  tolerations = [
+    { key = "dedicated", operator = "Equal", value = "research", effect = "NoSchedule" },
+    { key = "preemptible", operator = "Exists", effect = "NoExecute" },
+  ]
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.Len(t, planned.Tolerations, 2)
+		assert.Equal(t, researchspec.TolerationConfig{
+			Key: "dedicated", Operator: "Equal", Value: "research", Effect: "NoSchedule",
+		}, planned.Tolerations[0])
+		assert.Equal(t, researchspec.TolerationConfig{
+			Key: "preemptible", Operator: "Exists", Effect: "NoExecute",
+		}, planned.Tolerations[1])
+	})
+
+	t.Run("default operator is Equal", func(t *testing.T) {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  tolerations = [
+    { key = "dedicated", value = "research", effect = "PreferNoSchedule" },
+  ]
+}
+`)
+		require.NoError(t, config.RunPlan())
+		planned := golden.Blocks[*researchspec.ResearchBlock](config)[0].ResearchConfig()
+		require.Len(t, planned.Tolerations, 1)
+		assert.Equal(t, "Equal", planned.Tolerations[0].Operator)
+	})
+
+	errorCases := []struct {
+		name        string
+		tolerations string
+		wantErrPart string
+	}{
+		{
+			name:        "unknown key",
+			tolerations: `[{ key = "a", operator = "Exists", effect = "NoSchedule", node = "x" }]`,
+			wantErrPart: "unsupported attribute",
+		},
+		{
+			name:        "invalid effect",
+			tolerations: `[{ key = "a", operator = "Exists", effect = "Always" }]`,
+			wantErrPart: "effect",
+		},
+		{
+			name:        "missing effect",
+			tolerations: `[{ key = "a", operator = "Exists" }]`,
+			wantErrPart: "effect",
+		},
+		{
+			name:        "empty key",
+			tolerations: `[{ key = " ", operator = "Exists", effect = "NoSchedule" }]`,
+			wantErrPart: "key",
+		},
+		{
+			name:        "equal missing value",
+			tolerations: `[{ key = "a", operator = "Equal", effect = "NoSchedule" }]`,
+			wantErrPart: "value",
+		},
+		{
+			name:        "exists with value",
+			tolerations: `[{ key = "a", operator = "Exists", value = "v", effect = "NoSchedule" }]`,
+			wantErrPart: "value",
+		},
+		{
+			name:        "invalid operator",
+			tolerations: `[{ key = "a", operator = "In", effect = "NoSchedule" }]`,
+			wantErrPart: "operator",
+		},
+	}
+	for _, tc := range errorCases {
+		config := parseResearchConfig(t, `
+research "static" "market" {
+  model         = "model"
+  system_prompt = "Research carefully."
+  tolerations   = `+tc.tolerations+`
+}
+`)
+		require.ErrorContains(t, config.RunPlan(), tc.wantErrPart, tc.name)
+	}
+}
+
+func TestDynamicTaskContextGovernorAndTolerations(t *testing.T) {
+	t.Parallel()
+
+	task := cty.ObjectVal(map[string]cty.Value{
+		"model":                    cty.StringVal("wire-model"),
+		"system_prompt":            cty.StringVal("Research carefully."),
+		"context_window":           cty.NumberIntVal(64000),
+		"auto_compact_token_limit": cty.NumberIntVal(32000),
+		"read_only_call_cap":       cty.NumberIntVal(5),
+		"tolerations": cty.TupleVal([]cty.Value{
+			cty.ObjectVal(map[string]cty.Value{
+				"key": cty.StringVal("dedicated"), "operator": cty.StringVal("Equal"),
+				"value": cty.StringVal("research"), "effect": cty.StringVal("NoSchedule"),
+			}),
+			cty.ObjectVal(map[string]cty.Value{
+				"key": cty.StringVal("preemptible"), "operator": cty.StringVal("Exists"),
+				"effect": cty.StringVal("NoExecute"),
+			}),
+		}),
+		"artifact": cty.EmptyObjectVal,
+		"retry":    cty.NullVal(cty.DynamicPseudoType),
+	})
+	config, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	assert.Equal(t, 64000, config.ContextGovernor.ContextWindow)
+	assert.Equal(t, 32000, config.ContextGovernor.AutoCompactTokenLimit)
+	assert.Equal(t, 5, config.ContextGovernor.ReadOnlyCallCap)
+	require.Len(t, config.Tolerations, 2)
+	assert.Equal(t, "dedicated", config.Tolerations[0].Key)
+	assert.Equal(t, "preemptible", config.Tolerations[1].Key)
+
+	invalid := cty.ObjectVal(map[string]cty.Value{
+		"model":         cty.StringVal("wire-model"),
+		"system_prompt": cty.StringVal("Research carefully."),
+		"tolerations": cty.TupleVal([]cty.Value{
+			cty.ObjectVal(map[string]cty.Value{
+				"key": cty.StringVal("dedicated"), "operator": cty.StringVal("Exists"),
+				"effect": cty.StringVal("BadEffect"),
+			}),
+		}),
+		"artifact": cty.EmptyObjectVal,
+		"retry":    cty.NullVal(cty.DynamicPseudoType),
+	})
+	_, err = researchspec.DecodeDynamicTask(invalid)
+	require.ErrorContains(t, err, "effect")
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockExportsReviseTriageGovernorAndTolerations(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+research "static" "market" {
+  model                    = "model"
+  system_prompt            = "Research carefully."
+  context_window           = 128000
+  auto_compact_token_limit = 102400
+  read_only_call_cap       = 8
+  tolerations = [
+    { key = "dedicated", operator = "Equal", value = "research", effect = "NoSchedule" },
+    { key = "preemptible", operator = "Exists", effect = "NoExecute" },
+  ]
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      model_provider    = model_provider.fast
+      model             = "triage-model"
+      reasoning_effort  = "low"
+      timeout           = "5500ms"
+      max_output_tokens = 1024
+    }
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	values := config.EvalContext().Variables["research"].GetAttr("static").GetAttr("market")
+	assert.Equal(t, cty.NumberIntVal(128000), values.GetAttr("context_window"))
+	assert.Equal(t, cty.NumberIntVal(102400), values.GetAttr("auto_compact_token_limit"))
+	assert.Equal(t, cty.NumberIntVal(8), values.GetAttr("read_only_call_cap"))
+	tolerations := values.GetAttr("tolerations")
+	require.Equal(t, 2, tolerations.LengthInt())
+	assert.Equal(t, "dedicated", tolerations.Index(cty.NumberIntVal(0)).GetAttr("key").AsString())
+
+	qc := values.GetAttr("qc")
+	require.Equal(t, 1, qc.LengthInt())
+	revise := qc.Index(cty.NumberIntVal(0)).GetAttr("revise_triage")
+	require.Equal(t, 1, revise.LengthInt())
+	triage := revise.Index(cty.NumberIntVal(0))
+	assertReference(t, triage.GetAttr("model_provider"), "model_provider.fast", "provider")
+	assert.Equal(t, "triage-model", triage.GetAttr("model").AsString())
+	assert.Equal(t, "low", triage.GetAttr("reasoning_effort").AsString())
+	assert.Equal(t, "5500ms", triage.GetAttr("timeout").AsString())
+	assert.Equal(t, cty.NumberIntVal(1024), triage.GetAttr("max_output_tokens"))
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestResearchBlockSerializesReviseTriageGovernorAndTolerationsInDeferredExpression(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+fixture_tool "finish" {}
+
+research "static" "source" {
+  model             = "model"
+  system_prompt     = "source"
+  terminate_tool_id = fixture_tool.finish.id
+}
+
+research "static" "summary" {
+  model                    = "model"
+  system_prompt            = "summary"
+  prompt                   = research.static.source.result
+  context_window           = 32000
+  auto_compact_token_limit = 16000
+  read_only_call_cap       = 4
+  tolerations = [
+    { key = "dedicated", operator = "Equal", value = "research", effect = "NoSchedule" },
+  ]
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      model             = "triage-model"
+      timeout           = "5500ms"
+      max_output_tokens = 1024
+    }
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	value := config.EvalContext().Variables["research"].GetAttr("static").GetAttr("summary")
+	assert.Equal(t, cty.NumberIntVal(32000), value.GetAttr("context_window"))
+	assert.Equal(t, cty.NumberIntVal(16000), value.GetAttr("auto_compact_token_limit"))
+	assert.Equal(t, cty.NumberIntVal(4), value.GetAttr("read_only_call_cap"))
+	tolerations := value.GetAttr("tolerations")
+	require.Equal(t, 1, tolerations.LengthInt())
+	qc := value.GetAttr("qc")
+	require.Equal(t, 1, qc.LengthInt())
+	revise := qc.Index(cty.NumberIntVal(0)).GetAttr("revise_triage")
+	require.Equal(t, 1, revise.LengthInt())
+	triage := revise.Index(cty.NumberIntVal(0))
+	assert.Equal(t, "triage-model", triage.GetAttr("model").AsString())
+	assert.Equal(t, "5500ms", triage.GetAttr("timeout").AsString())
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestDeferredReviseTriagePreservesDynamicIteratorBinding(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+fixture_tool "finish" {}
+
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = fixture_tool.finish.id
+}
+
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+    dynamic "revise_triage" {
+      for_each = ["fast-model"]
+      content {
+        model = revise_triage.value
+      }
+    }
+  }
+}
+`)
+	require.NoError(t, config.RunPlan())
+	blocks := golden.Blocks[*researchspec.ResearchBlock](config)
+	require.Len(t, blocks, 2)
+	var summary *researchspec.ResearchBlock
+	for _, block := range blocks {
+		if block.Name() == "summary" {
+			summary = block
+		}
+	}
+	require.NotNil(t, summary)
+	expression := summary.DeferredTaskExpression()
+	require.NotEmpty(t, expression)
+
+	parsed, diagnostics := hclsyntax.ParseExpression([]byte(expression), "deferred.r42", hcl.InitialPos)
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	evalContext := config.EvalContext().NewChild()
+	evalContext.Variables = map[string]cty.Value{
+		"research": cty.ObjectVal(map[string]cty.Value{
+			"static": cty.ObjectVal(map[string]cty.Value{
+				"seed": cty.ObjectVal(map[string]cty.Value{
+					"result": cty.StringVal("seed result"),
+				}),
+			}),
+		}),
+	}
+	task, diagnostics := parsed.Value(evalContext)
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	decoded, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	require.NotNil(t, decoded.QC)
+	require.NotNil(t, decoded.QC.ReviseTriage)
+	require.NotNil(t, decoded.QC.ReviseTriage.Model)
+	assert.Equal(t, "fast-model", *decoded.QC.ReviseTriage.Model)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestDeferredReviseTriageRejectsInvalidShape(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	base := `
+fixture_tool "finish" {}
+
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = fixture_tool.finish.id
+}
+
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+    %s
+  }
+}
+`
+	t.Run("retry subblock is rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, fmt.Sprintf(base, `
+    revise_triage {
+      retry {}
+    }
+`))
+		require.ErrorContains(t, config.RunPlan(), "retry")
+	})
+	t.Run("label is rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, fmt.Sprintf(base, `revise_triage "named" {}`))
+		require.ErrorContains(t, config.RunPlan(), "label")
+	})
+	t.Run("unknown attribute is rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, fmt.Sprintf(base, `revise_triage { unknown = "value" }`))
+		require.ErrorContains(t, config.RunPlan(), "unknown")
+	})
+	t.Run("attribute form is rejected", func(t *testing.T) {
+		config := parseResearchConfig(t, fmt.Sprintf(base, `revise_triage = {}`))
+		require.ErrorContains(t, config.RunPlan(), "revise_triage")
+	})
+	t.Run("valid empty block still plans", func(t *testing.T) {
+		config := parseResearchConfig(t, fmt.Sprintf(base, `revise_triage {}`))
+		require.NoError(t, config.RunPlan())
+	})
+}
+
+func TestDecodeDynamicTaskRejectsTypedNullToleration(t *testing.T) {
+	t.Parallel()
+
+	tolerationType := cty.Object(map[string]cty.Type{
+		"key": cty.String, "operator": cty.String, "value": cty.String, "effect": cty.String,
+	})
+	task := cty.ObjectVal(map[string]cty.Value{
+		"model":         cty.StringVal("model"),
+		"system_prompt": cty.StringVal("Summarize."),
+		"tolerations": cty.ListVal([]cty.Value{
+			cty.NullVal(tolerationType),
+		}),
+		"artifact": cty.EmptyObjectVal,
+		"retry":    cty.NullVal(cty.DynamicPseudoType),
+	})
+
+	_, err := researchspec.DecodeDynamicTask(task)
+	require.ErrorContains(t, err, "tolerations[0]")
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestDeferredStaticResearchTolerationsOnlyTriggersDeferral(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+fixture_tool "finish" {}
+
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the pool name."
+  terminate_tool_id = fixture_tool.finish.id
+}
+
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  tolerations = [{
+    key    = "pool"
+    value  = research.static.seed.result
+    effect = "NoSchedule"
+  }]
+}
+`)
+	require.NoError(t, config.RunPlan())
+	blocks := golden.Blocks[*researchspec.ResearchBlock](config)
+	require.Len(t, blocks, 2)
+	var summary *researchspec.ResearchBlock
+	for _, block := range blocks {
+		if block.Name() == "summary" {
+			summary = block
+		}
+	}
+	require.NotNil(t, summary)
+	expression := summary.DeferredTaskExpression()
+	require.NotEmpty(t, expression)
+
+	evaluate := func(t *testing.T, pool string) cty.Value {
+		t.Helper()
+		parsed, diagnostics := hclsyntax.ParseExpression([]byte(expression), "deferred.r42", hcl.InitialPos)
+		require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+		evalContext := config.EvalContext().NewChild()
+		evalContext.Variables = map[string]cty.Value{
+			"research": cty.ObjectVal(map[string]cty.Value{
+				"static": cty.ObjectVal(map[string]cty.Value{
+					"seed": cty.ObjectVal(map[string]cty.Value{
+						"result": cty.StringVal(pool),
+					}),
+				}),
+			}),
+		}
+		value, diagnostics := parsed.Value(evalContext)
+		require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+		return value
+	}
+
+	decoded, err := researchspec.DecodeDynamicTask(evaluate(t, "pool-a"))
+	require.NoError(t, err)
+	require.Len(t, decoded.Tolerations, 1)
+	assert.Equal(t, researchspec.TolerationConfig{
+		Key: "pool", Operator: "Equal", Value: "pool-a", Effect: "NoSchedule",
+	}, decoded.Tolerations[0])
+
+	_, err = researchspec.DecodeDynamicTask(evaluate(t, ""))
+	require.ErrorContains(t, err, "tolerations[0]")
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestDeferredStaticResearchContextWindowOnlyTriggersDeferral(t *testing.T) {
+	registerResearchV2SchemaBlocks()
+	config := parseResearchConfig(t, `
+fixture_tool "finish" {}
+
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the context-window size."
+  terminate_tool_id = fixture_tool.finish.id
+}
+
+research "static" "summary" {
+  model          = "model"
+  system_prompt  = "Summarize."
+  context_window = research.static.seed.result
+}
+`)
+	require.NoError(t, config.RunPlan())
+	blocks := golden.Blocks[*researchspec.ResearchBlock](config)
+	require.Len(t, blocks, 2)
+	var summary *researchspec.ResearchBlock
+	for _, block := range blocks {
+		if block.Name() == "summary" {
+			summary = block
+		}
+	}
+	require.NotNil(t, summary)
+	expression := summary.DeferredTaskExpression()
+	require.NotEmpty(t, expression)
+
+	parsed, diagnostics := hclsyntax.ParseExpression([]byte(expression), "deferred.r42", hcl.InitialPos)
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	evalContext := config.EvalContext().NewChild()
+	evalContext.Variables = map[string]cty.Value{
+		"research": cty.ObjectVal(map[string]cty.Value{
+			"static": cty.ObjectVal(map[string]cty.Value{
+				"seed": cty.ObjectVal(map[string]cty.Value{
+					"result": cty.NumberIntVal(32000),
+				}),
+			}),
+		}),
+	}
+	task, diagnostics := parsed.Value(evalContext)
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	decoded, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	assert.Equal(t, 32000, decoded.ContextGovernor.ContextWindow)
 }

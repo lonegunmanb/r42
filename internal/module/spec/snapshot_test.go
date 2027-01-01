@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/r42/internal/config"
 	"github.com/lonegunmanb/r42/internal/harness"
@@ -442,4 +443,220 @@ func TestFinalizeDynamicResearchSnapshotRejectsMissingPhaseHarness(t *testing.T)
 			require.ErrorContains(t, err, test.phase+` harness "harness.missing" was not planned`)
 		})
 	}
+}
+
+func TestResearchSnapshotRoundTripsReviseTriageGovernorAndTolerations(t *testing.T) {
+	t.Parallel()
+
+	initial := researchSnapshot{
+		Model:                 "test-model",
+		Profile:               "test-model",
+		SystemPrompt:          "Research.",
+		MaxProtocolAttempts:   researchspec.DefaultMaxProtocolAttempts,
+		CollectionBatchSize:   researchspec.DefaultCollectionBatchSize,
+		ModelProviderRef:      config.OptionalRef{State: config.RefAddress, Address: "model_provider.primary"},
+		ContextWindow:         128000,
+		AutoCompactTokenLimit: 102400,
+		ReadOnlyCallCap:       9,
+		Tolerations: []researchspec.TolerationConfig{
+			{Key: "dedicated", Operator: "Equal", Value: "research", Effect: "NoSchedule"},
+			{Key: "preemptible", Operator: "Exists", Effect: "NoExecute"},
+		},
+		QC: &qcSnapshot{
+			Criteria:  map[string]string{"coverage": "Cover."},
+			MaxRounds: 2,
+			ReviseTriage: &reviseTriageSnapshot{
+				Model:              ptrString("triage-model"),
+				ReasoningEffort:    ptrString("low"),
+				TimeoutNanoseconds: int64(5500 * time.Millisecond),
+				MaxOutputTokens:    1024,
+				ModelProviderRef:   config.OptionalRef{State: config.RefAddress, Address: "model_provider.primary"},
+			},
+		},
+		Providers: map[string]*providerSnapshot{},
+		Artifacts: nil,
+		Starlark:  researchspec.DefaultStarlarkConfig(),
+	}
+
+	encoded, err := json.Marshal(initial)
+	require.NoError(t, err)
+	value := cty.ObjectVal(map[string]cty.Value{
+		"model":   cty.StringVal("test-model"),
+		"payload": cty.StringVal(string(encoded)),
+	})
+
+	decoded, err := DecodeResearchPlan(value)
+	require.NoError(t, err)
+	assert.Equal(t, 128000, decoded.Config.ContextGovernor.ContextWindow)
+	assert.Equal(t, 102400, decoded.Config.ContextGovernor.AutoCompactTokenLimit)
+	assert.Equal(t, 9, decoded.Config.ContextGovernor.ReadOnlyCallCap)
+	require.Len(t, decoded.Config.Tolerations, 2)
+	assert.Equal(t, "dedicated", decoded.Config.Tolerations[0].Key)
+	assert.Equal(t, "preemptible", decoded.Config.Tolerations[1].Key)
+	require.NotNil(t, decoded.Config.QC)
+	require.NotNil(t, decoded.Config.QC.ReviseTriage)
+	triage := decoded.Config.QC.ReviseTriage
+	require.NotNil(t, triage.Model)
+	assert.Equal(t, "triage-model", *triage.Model)
+	require.NotNil(t, triage.ReasoningEffort)
+	assert.Equal(t, "low", *triage.ReasoningEffort)
+	assert.Equal(t, 5500*time.Millisecond, triage.Timeout)
+	assert.Equal(t, 1024, triage.MaxOutputTokens)
+	assert.Equal(t, config.RefAddress, triage.ModelProviderRef.State)
+
+	finalized, err := FinalizeResearchSnapshot(value, testRootExecution())
+	require.NoError(t, err)
+	finalizedPlan, err := DecodeResearchPlan(finalized)
+	require.NoError(t, err)
+	require.NotNil(t, finalizedPlan.ReviseTriageProvider)
+	assert.Equal(t, "https://primary.example.test", finalizedPlan.ReviseTriageProvider.Endpoint)
+	require.NotNil(t, finalizedPlan.Config.QC)
+	require.NotNil(t, finalizedPlan.Config.QC.ReviseTriage)
+	assert.Equal(t, 5500*time.Millisecond, finalizedPlan.Config.QC.ReviseTriage.Timeout)
+	assert.Equal(t, 128000, finalizedPlan.Config.ContextGovernor.ContextWindow)
+	require.Len(t, finalizedPlan.Config.Tolerations, 2)
+}
+
+func TestFinalizeResearchSnapshotReviseTriageInheritsRootDefaultProvider(t *testing.T) {
+	t.Parallel()
+
+	initial := researchSnapshot{
+		Model:               "test-model",
+		Profile:             "test-model",
+		SystemPrompt:        "Research.",
+		MaxProtocolAttempts: researchspec.DefaultMaxProtocolAttempts,
+		CollectionBatchSize: researchspec.DefaultCollectionBatchSize,
+		QC: &qcSnapshot{
+			Criteria:  map[string]string{"coverage": "Cover."},
+			MaxRounds: 2,
+			ReviseTriage: &reviseTriageSnapshot{
+				TimeoutNanoseconds: int64(60 * time.Second),
+				MaxOutputTokens:    2048,
+			},
+		},
+		Providers: map[string]*providerSnapshot{},
+		Starlark:  researchspec.DefaultStarlarkConfig(),
+	}
+	encoded, err := json.Marshal(initial)
+	require.NoError(t, err)
+	value := cty.ObjectVal(map[string]cty.Value{
+		"model":   cty.StringVal("test-model"),
+		"payload": cty.StringVal(string(encoded)),
+	})
+
+	finalized, err := FinalizeResearchSnapshot(value, testRootExecution())
+	require.NoError(t, err)
+	plan, err := DecodeResearchPlan(finalized)
+	require.NoError(t, err)
+	require.NotNil(t, plan.ReviseTriageProvider)
+	assert.Equal(t, "https://primary.example.test", plan.ReviseTriageProvider.Endpoint)
+
+	emptyRoot := testRootExecution()
+	emptyRoot.Catalog.ProviderAddrs = nil
+	emptyRoot.Providers = nil
+	_, err = FinalizeResearchSnapshot(value, emptyRoot)
+	require.ErrorContains(t, err, "revise_triage model_provider")
+}
+
+func TestDynamicResearchPlanResolveFillsReviseTriageProvider(t *testing.T) {
+	t.Parallel()
+
+	root := testRootExecution()
+	planned := DynamicResearchPlan{
+		Expression:          "[1]",
+		Providers:           root.Providers,
+		RootDefaultsCatalog: root.Catalog,
+		Sandboxes:           root.Sandboxes,
+		Harnesses:           root.Harnesses,
+	}
+	criteria := cty.MapVal(map[string]cty.Value{"coverage": cty.StringVal("Cover.")})
+	resolved, err := planned.Resolve(researchspec.Config{
+		Model:        "test-model",
+		SystemPrompt: "Research.",
+		ContextGovernor: researchspec.ContextGovernorConfig{
+			ContextWindow:         64000,
+			AutoCompactTokenLimit: 32000,
+			ReadOnlyCallCap:       3,
+		},
+		Tolerations: []researchspec.TolerationConfig{
+			{Key: "dedicated", Operator: "Exists", Effect: "NoSchedule"},
+		},
+		QC: &researchspec.QCConfig{
+			Criteria: criteria,
+			ReviseTriage: &researchspec.ReviseTriageConfig{
+				Timeout:         5500 * time.Millisecond,
+				MaxOutputTokens: 1024,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resolved.ReviseTriageProvider)
+	assert.Equal(t, "https://primary.example.test", resolved.ReviseTriageProvider.Endpoint)
+	assert.Equal(t, 64000, resolved.Config.ContextGovernor.ContextWindow)
+	require.Len(t, resolved.Config.Tolerations, 1)
+	require.NotNil(t, resolved.Config.QC.ReviseTriage)
+	assert.Equal(t, 5500*time.Millisecond, resolved.Config.QC.ReviseTriage.Timeout)
+
+	emptyRoot := DynamicResearchPlan{
+		Expression: "[1]",
+		Providers:  map[string]*provider.Config{},
+		Sandboxes:  root.Sandboxes,
+		Harnesses:  root.Harnesses,
+	}
+	_, err = emptyRoot.Resolve(researchspec.Config{
+		Model:        "test-model",
+		SystemPrompt: "Research.",
+		QC: &researchspec.QCConfig{
+			Criteria: criteria,
+			ReviseTriage: &researchspec.ReviseTriageConfig{
+				Timeout:         60 * time.Second,
+				MaxOutputTokens: 2048,
+			},
+		},
+	})
+	require.ErrorContains(t, err, "revise_triage model_provider")
+}
+
+func TestResearchPlanResolveDeferredStaticCarriesReviseTriageProvider(t *testing.T) {
+	t.Parallel()
+
+	root := testRootExecution()
+	planned := ResearchPlan{
+		Expression:          "local.deferred",
+		Providers:           root.Providers,
+		RootDefaultsCatalog: root.Catalog,
+		Sandboxes:           root.Sandboxes,
+		Harnesses:           root.Harnesses,
+	}
+	criteria := cty.MapVal(map[string]cty.Value{"coverage": cty.StringVal("Cover.")})
+	resolved, err := planned.Resolve(researchspec.Config{
+		Model:        "test-model",
+		SystemPrompt: "Research.",
+		QC: &researchspec.QCConfig{
+			Criteria: criteria,
+			ReviseTriage: &researchspec.ReviseTriageConfig{
+				Timeout:         60 * time.Second,
+				MaxOutputTokens: 2048,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resolved.ReviseTriageProvider)
+	assert.Equal(t, "https://primary.example.test", resolved.ReviseTriageProvider.Endpoint)
+}
+
+func TestDecodeLegacyV1SnapshotWithoutReviseTriageOrGovernorFields(t *testing.T) {
+	t.Parallel()
+
+	legacy := `{"model":"legacy-model","profile":"legacy-model","system_prompt":"Research.","max_protocol_attempts":10,"collection_batch_size":10,"retry":{"lifecycle_retries":0,"model_call_retries":0,"interval_seconds":0,"max_interval_seconds":0,"error_message_regex":null},"policy":{"permission":"approve_all"},"artifacts":null,"starlark":{"enable_fetch_artifact":false,"enable_export_artifact":false,"enable_tool_call":false,"enable_finish_research":false}}`
+	value := cty.ObjectVal(map[string]cty.Value{
+		"model":   cty.StringVal("legacy-model"),
+		"payload": cty.StringVal(legacy),
+	})
+	plan, err := DecodeResearchPlan(value)
+	require.NoError(t, err)
+	assert.Nil(t, plan.ReviseTriageProvider)
+	assert.Equal(t, researchspec.ContextGovernorConfig{}, plan.Config.ContextGovernor)
+	assert.Nil(t, plan.Config.Tolerations)
+	assert.Nil(t, plan.Config.QC)
 }

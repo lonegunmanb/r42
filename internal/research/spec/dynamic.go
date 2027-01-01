@@ -105,6 +105,9 @@ func PlanDynamicTasks(value cty.Value) (cty.Value, error) {
 	for index := 0; iterator.Next(); index++ {
 		_, task := iterator.Element()
 		if !task.IsWhollyKnown() {
+			if err := validatePartialDynamicTask(task); err != nil {
+				return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, err)
+			}
 			result = append(result, cty.UnknownVal(dynamicTaskOutputType(task.Type(), taskHasTerminatingTool(task))))
 			continue
 		}
@@ -115,6 +118,29 @@ func PlanDynamicTasks(value cty.Value) (cty.Value, error) {
 		result = append(result, plannedDynamicTaskValue(task, config))
 	}
 	return cty.TupleVal(result).WithMarks(inheritedMarks), nil
+}
+
+func validatePartialDynamicTask(task cty.Value) error {
+	unmarked, _ := task.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.Type().Equals(cty.NilType) || !unmarked.IsKnown() || unmarked.IsNull() {
+		return nil
+	}
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return nil
+	}
+	if _, misplaced := taskAttribute(unmarked, "revise_triage"); misplaced {
+		return errors.New("revise_triage must be configured under qc, not at the top level of a dynamic research task")
+	}
+	if qc, ok := taskAttribute(unmarked, "qc"); ok {
+		if err := validatePartialQCBlock(qc); err != nil {
+			return err
+		}
+	}
+	projection, err := ExtractReviseTriageProviderProjection(unmarked)
+	if err != nil {
+		return err
+	}
+	return projection.ValidatePhase1()
 }
 
 func DecodeDynamicTasks(value cty.Value) ([]Config, []cty.Value, error) {
@@ -148,6 +174,9 @@ func DecodeDynamicTask(value cty.Value) (Config, error) {
 	}
 	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
 		return Config{}, fmt.Errorf("task must be an object")
+	}
+	if _, misplaced := dynamicAttribute(unmarked, "revise_triage"); misplaced {
+		return Config{}, errors.New("revise_triage must be configured under qc, not at the top level of a dynamic research task")
 	}
 
 	block := &ResearchBlock{ModelProvider: cty.NilVal, Sandbox: cty.NilVal, Harness: cty.NilVal}
@@ -283,6 +312,18 @@ func DecodeDynamicTask(value cty.Value) (Config, error) {
 		return Config{}, err
 	}
 	if block.MaxCollectionRounds, err = dynamicOptionalInt(unmarked, "max_collection_rounds"); err != nil {
+		return Config{}, err
+	}
+	if block.ContextWindow, err = dynamicOptionalValue(unmarked, "context_window"); err != nil {
+		return Config{}, err
+	}
+	if block.AutoCompactTokenLimit, err = dynamicOptionalValue(unmarked, "auto_compact_token_limit"); err != nil {
+		return Config{}, err
+	}
+	if block.ReadOnlyCallCap, err = dynamicOptionalValue(unmarked, "read_only_call_cap"); err != nil {
+		return Config{}, err
+	}
+	if block.Tolerations, err = dynamicOptionalValue(unmarked, "tolerations"); err != nil {
 		return Config{}, err
 	}
 	if block.CollectionQCBlocks, err = dynamicCollectionQCBlocks(unmarked); err != nil {
@@ -640,7 +681,7 @@ func dynamicQCBlocks(object cty.Value) ([]QCBlock, error) {
 		"criteria": {}, "model_provider": {}, "harness": {}, "model": {}, "reasoning_effort": {},
 		"tool_ids": {}, "tool_call_quota": {}, "allowed_tools": {}, "disallowed_tools": {},
 		"skill_directories": {}, "skills": {}, "disabled_skills": {}, "permission": {},
-		"max_qc_rounds": {}, "retry": {},
+		"max_qc_rounds": {}, "retry": {}, "revise_triage": {},
 	}); err != nil {
 		return nil, err
 	}
@@ -697,7 +738,50 @@ func dynamicQCBlocks(object cty.Value) ([]QCBlock, error) {
 	if block.RetryBlocks, err = dynamicRetryBlocks(unmarked); err != nil {
 		return nil, err
 	}
+	if block.ReviseTriageBlocks, err = dynamicReviseTriageBlocks(unmarked); err != nil {
+		return nil, err
+	}
 	return []QCBlock{block}, nil
+}
+
+func dynamicReviseTriageBlocks(object cty.Value) ([]ReviseTriageBlock, error) {
+	value, ok := dynamicAttribute(object, "revise_triage")
+	if !ok || value.IsNull() {
+		return nil, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return nil, errors.New("revise_triage must be an object")
+	}
+	attributes := unmarked.AsValueMap()
+	if _, exists := attributes["enabled"]; exists {
+		return nil, errors.New("revise_triage does not support enabled; omit the block to disable")
+	}
+	for _, name := range slices.Sorted(maps.Keys(attributes)) {
+		switch name {
+		case "model_provider", "model", "reasoning_effort", "timeout", "max_output_tokens":
+		default:
+			return nil, fmt.Errorf("revise_triage contains unsupported attribute %q", name)
+		}
+	}
+	block := ReviseTriageBlock{ModelProvider: cty.NilVal}
+	var err error
+	if block.ModelProvider, err = dynamicOptionalValue(unmarked, "model_provider"); err != nil {
+		return nil, err
+	}
+	if block.Model, err = dynamicOptionalValue(unmarked, "model"); err != nil {
+		return nil, err
+	}
+	if block.ReasoningEffort, err = dynamicOptionalValue(unmarked, "reasoning_effort"); err != nil {
+		return nil, err
+	}
+	if block.Timeout, err = dynamicOptionalValue(unmarked, "timeout"); err != nil {
+		return nil, err
+	}
+	if block.MaxOutputTokens, err = dynamicOptionalValue(unmarked, "max_output_tokens"); err != nil {
+		return nil, err
+	}
+	return []ReviseTriageBlock{block}, nil
 }
 
 func dynamicCollectionQCBlocks(object cty.Value) ([]CollectionQCBlock, error) {

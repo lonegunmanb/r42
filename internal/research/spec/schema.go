@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -70,6 +71,10 @@ type ResearchBlock struct {
 	CollectionDisabledSkills        []string              `hcl:"collection_disabled_skills,optional"`
 	CollectionBatchSize             *int                  `hcl:"collection_batch_size,optional"`
 	MaxCollectionRounds             *int                  `hcl:"max_collection_rounds,optional"`
+	ContextWindow                   cty.Value             `hcl:"context_window,optional"`
+	AutoCompactTokenLimit           cty.Value             `hcl:"auto_compact_token_limit,optional"`
+	ReadOnlyCallCap                 cty.Value             `hcl:"read_only_call_cap,optional"`
+	Tolerations                     cty.Value             `hcl:"tolerations,optional"`
 	CollectionQCBlocks              []CollectionQCBlock   `hcl:"collection_qc,block"`
 	StarlarkBlocks                  []StarlarkBlock       `hcl:"starlark,block"`
 
@@ -171,7 +176,7 @@ func declaredArtifactReferences(block *golden.BaseBlock, context *hcl.EvalContex
 func (b *ResearchBlock) ExecuteDuringPlan() error {
 	return debuglog.PlanBlock(b.Context(), b.Address(), b.BlockType(), func() error {
 		if b.deferredTaskExpression != "" && !b.deferredImportsOnly {
-			return nil
+			return b.validateDeferredTaskKnownFields()
 		}
 		if err := b.validateNativeStringFields(); err != nil {
 			return err
@@ -187,6 +192,78 @@ func (b *ResearchBlock) ExecuteDuringPlan() error {
 		b.plannedPath = plannedBlockPath(b.BaseBlock)
 		return nil
 	})
+}
+
+func (b *ResearchBlock) validateDeferredTaskKnownFields() error {
+	if isAbsentCtyValue(b.plannedTaskValue) {
+		return nil
+	}
+	unmarked, _ := b.plannedTaskValue.UnmarkDeep()
+	projection, err := ExtractReviseTriageProviderProjection(unmarked)
+	if err != nil {
+		return err
+	}
+	if err := projection.ValidatePhase1(); err != nil {
+		return err
+	}
+	if tolerations, ok := taskAttribute(unmarked, "tolerations"); ok {
+		if err := validatePartialTolerations(tolerations); err != nil {
+			return err
+		}
+	}
+	if qc, ok := taskAttribute(unmarked, "qc"); ok {
+		if err := validatePartialQCBlock(qc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePartialQCBlock(value cty.Value) error {
+	if isAbsentCtyValue(value) {
+		return nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() ||
+		(!unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType()) {
+		return nil
+	}
+	container, _ := value.Unmark()
+	quota, ok := taskAttribute(container, "tool_call_quota")
+	if !ok {
+		return nil
+	}
+	return validatePartialNumberMap(quota, "qc tool_call_quota")
+}
+
+func validatePartialNumberMap(value cty.Value, scope string) error {
+	if isAbsentCtyValue(value) {
+		return nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() {
+		return nil
+	}
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return fmt.Errorf("%s must be a map of whole numbers", scope)
+	}
+	container, _ := value.Unmark()
+	for key, entry := range container.AsValueMap() {
+		if isAbsentCtyValue(entry) {
+			continue
+		}
+		entryUnmarked, _ := entry.UnmarkDeep()
+		if entryUnmarked.IsNull() || !entryUnmarked.IsKnown() {
+			continue
+		}
+		if !entryUnmarked.Type().Equals(cty.Number) {
+			return fmt.Errorf("%s for %q must be a whole number", scope, key)
+		}
+		if _, accuracy := entryUnmarked.AsBigFloat().Int64(); accuracy != big.Exact {
+			return fmt.Errorf("%s for %q must be a whole number", scope, key)
+		}
+	}
+	return nil
 }
 
 func (b *ResearchBlock) Apply() error {
@@ -220,6 +297,7 @@ func (b *ResearchBlock) validateNativeStringFields() error {
 	}
 	if err := validateNumberAttributes(root, b.EvalContext(), "research", []string{
 		"max_protocol_attempts", "collection_batch_size", "max_collection_rounds",
+		"context_window", "auto_compact_token_limit", "read_only_call_cap",
 	}); err != nil {
 		return err
 	}
@@ -289,11 +367,21 @@ func validateQCStringFields(block *golden.HclBlock, context *hcl.EvalContext) er
 		return err
 	}
 	for _, nested := range block.NestedBlocks() {
-		if nested.Type == "retry" {
+		switch nested.Type {
+		case "retry":
 			if err := validateNumberAttributes(nested, context, "qc retry", retryNumberAttributeNames()); err != nil {
 				return err
 			}
-			return validateStringCollections(nested, context, "qc retry", []string{"error_message_regex"})
+			if err := validateStringCollections(nested, context, "qc retry", []string{"error_message_regex"}); err != nil {
+				return err
+			}
+		case "revise_triage":
+			if err := validateStringAttributes(nested, context, "qc revise_triage", []string{"model", "reasoning_effort", "timeout"}); err != nil {
+				return err
+			}
+			if err := validateNumberAttributes(nested, context, "qc revise_triage", []string{"max_output_tokens"}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -384,6 +472,35 @@ func (b *ResearchBlock) ResearchConfig() Config {
 	return cloneConfig(b.planned)
 }
 
+func (b *ResearchBlock) PlannedTaskValue() cty.Value {
+	return b.plannedTaskValue
+}
+
+// SensitiveFields reports whether any plan-known research field or deferred
+// task projection carries sensitivity marks that must survive snapshot encoding.
+func (b *ResearchBlock) SensitiveFields() bool {
+	if !isAbsentCtyValue(b.Tolerations) && corespec.IsSensitive(b.Tolerations) {
+		return true
+	}
+	for _, value := range []cty.Value{b.ContextWindow, b.AutoCompactTokenLimit, b.ReadOnlyCallCap} {
+		if !isAbsentCtyValue(value) && corespec.IsSensitive(value) {
+			return true
+		}
+	}
+	for _, qc := range b.QCBlocks {
+		for _, triage := range qc.ReviseTriageBlocks {
+			for _, value := range []cty.Value{
+				triage.ModelProvider, triage.Model, triage.ReasoningEffort, triage.Timeout, triage.MaxOutputTokens,
+			} {
+				if !isAbsentCtyValue(value) && corespec.IsSensitive(value) {
+					return true
+				}
+			}
+		}
+	}
+	return !isAbsentCtyValue(b.plannedTaskValue) && corespec.IsSensitive(b.plannedTaskValue)
+}
+
 func (b *ResearchBlock) DeferredTaskExpression() string {
 	return b.deferredTaskExpression
 }
@@ -433,6 +550,10 @@ func (b *ResearchBlock) Values() map[string]cty.Value {
 		"collection_disabled_skills":          stringListValue(b.CollectionDisabledSkills),
 		"collection_batch_size":               optionalIntValue(b.CollectionBatchSize),
 		"max_collection_rounds":               optionalIntValue(b.MaxCollectionRounds),
+		"context_window":                      optionalCtyValue(b.ContextWindow, cty.Number),
+		"auto_compact_token_limit":            optionalCtyValue(b.AutoCompactTokenLimit, cty.Number),
+		"read_only_call_cap":                  optionalCtyValue(b.ReadOnlyCallCap, cty.Number),
+		"tolerations":                         projectTolerationsPublicValue(b.Tolerations, b.planned.Tolerations),
 		"collection_qc":                       collectionQCBlockValues(b.CollectionQCBlocks),
 		"starlark":                            starlarkBlockValues(b.StarlarkBlocks),
 	}
@@ -515,8 +636,184 @@ func qcBlockValues(blocks []QCBlock) cty.Value {
 		"permission":        optionalPermissionValue(block.Permission),
 		"max_qc_rounds":     optionalIntValue(block.MaxQCRounds),
 		"retry":             retryBlockValues(block.RetryBlocks),
+		"revise_triage":     reviseTriageBlockValues(block.ReviseTriageBlocks),
 	})
 	return cty.ListVal([]cty.Value{value})
+}
+
+func reviseTriageBlockValues(blocks []ReviseTriageBlock) cty.Value {
+	if len(blocks) != 1 {
+		return cty.ListValEmpty(reviseTriageBlockType())
+	}
+	block := blocks[0]
+	return cty.ListVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+		"model_provider":    optionalObjectValue(block.ModelProvider),
+		"model":             optionalCtyValue(block.Model, cty.String),
+		"reasoning_effort":  optionalCtyValue(block.ReasoningEffort, cty.String),
+		"timeout":           optionalCtyValue(block.Timeout, cty.String),
+		"max_output_tokens": optionalCtyValue(block.MaxOutputTokens, cty.Number),
+	})})
+}
+
+func reviseTriageBlockType() cty.Type {
+	return cty.Object(map[string]cty.Type{
+		"model_provider":    cty.EmptyObject,
+		"model":             cty.String,
+		"reasoning_effort":  cty.String,
+		"timeout":           cty.String,
+		"max_output_tokens": cty.Number,
+	})
+}
+
+func tolerationsValue(tolerations []TolerationConfig) cty.Value {
+	if len(tolerations) == 0 {
+		return cty.EmptyTupleVal
+	}
+	values := make([]cty.Value, len(tolerations))
+	for index, toleration := range tolerations {
+		values[index] = cty.ObjectVal(map[string]cty.Value{
+			"key":      cty.StringVal(toleration.Key),
+			"operator": cty.StringVal(toleration.Operator),
+			"value":    cty.StringVal(toleration.Value),
+			"effect":   cty.StringVal(toleration.Effect),
+		})
+	}
+	return cty.TupleVal(values)
+}
+
+func tolerationValueType() cty.Type {
+	return cty.Object(map[string]cty.Type{
+		"key":      cty.String,
+		"operator": cty.String,
+		"value":    cty.String,
+		"effect":   cty.String,
+	})
+}
+
+func projectTolerationsPublicValue(raw cty.Value, decoded []TolerationConfig) cty.Value {
+	if isAbsentCtyValue(raw) {
+		return tolerationsValue(decoded)
+	}
+	unmarked, _ := raw.Unmark()
+	if unmarked.IsNull() {
+		return tolerationsValue(decoded)
+	}
+	if !unmarked.IsKnown() {
+		out := cty.UnknownVal(cty.List(tolerationValueType()))
+		if corespec.IsSensitive(raw) {
+			out = corespec.MarkSensitive(out)
+		}
+		return out
+	}
+	if !unmarked.Type().IsListType() && !unmarked.Type().IsTupleType() && !unmarked.Type().IsSetType() {
+		return tolerationsValue(decoded)
+	}
+	values := make([]cty.Value, 0, unmarked.LengthInt())
+	iterator := unmarked.ElementIterator()
+	for iterator.Next() {
+		_, element := iterator.Element()
+		values = append(values, projectTolerationPublicElement(element))
+	}
+	if len(values) == 0 {
+		return cty.EmptyTupleVal
+	}
+	out := cty.TupleVal(values)
+	if raw.IsMarked() {
+		out = corespec.MarkSensitive(out)
+	}
+	return out
+}
+
+func projectTolerationPublicElement(element cty.Value) cty.Value {
+	unmarked, _ := element.Unmark()
+	if !unmarked.IsKnown() {
+		out := cty.UnknownVal(tolerationValueType())
+		if corespec.IsSensitive(element) {
+			out = corespec.MarkSensitive(out)
+		}
+		return out
+	}
+	if unmarked.IsNull() || (!unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType()) {
+		out := cty.NullVal(tolerationValueType())
+		if corespec.IsSensitive(element) {
+			out = corespec.MarkSensitive(out)
+		}
+		return out
+	}
+	attributes := map[string]cty.Value{}
+	operator, hasOperator := taskAttribute(element, "operator")
+	operatorExists := false
+	if !hasOperator || isNullCtyValue(operator) {
+		out := cty.StringVal("Equal")
+		if element.IsMarked() {
+			out = corespec.MarkSensitive(out)
+		}
+		attributes["operator"] = out
+	} else {
+		attributes["operator"] = tolerationFieldString(operator)
+		operatorUnmarked, _ := operator.UnmarkDeep()
+		operatorExists = operatorUnmarked.IsKnown() && !operatorUnmarked.IsNull() &&
+			operatorUnmarked.Type().Equals(cty.String) && operatorUnmarked.AsString() == "Exists"
+	}
+	for _, name := range []string{"key", "value", "effect"} {
+		field, present := taskAttribute(element, name)
+		if name == "value" && operatorExists && (!present || isNullCtyValue(field)) {
+			out := cty.StringVal("")
+			if element.IsMarked() || (present && corespec.IsSensitive(field)) {
+				out = corespec.MarkSensitive(out)
+			}
+			attributes[name] = out
+			continue
+		}
+		if !present {
+			out := cty.NullVal(cty.String)
+			if element.IsMarked() {
+				out = corespec.MarkSensitive(out)
+			}
+			attributes[name] = out
+			continue
+		}
+		attributes[name] = tolerationFieldString(field)
+	}
+	out := cty.ObjectVal(attributes)
+	if element.IsMarked() {
+		out = corespec.MarkSensitive(out)
+	}
+	return out
+}
+
+func tolerationFieldString(value cty.Value) cty.Value {
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		out := cty.NullVal(cty.String)
+		if corespec.IsSensitive(value) {
+			out = corespec.MarkSensitive(out)
+		}
+		return out
+	}
+	if !unmarked.IsKnown() {
+		out := cty.UnknownVal(cty.String)
+		if corespec.IsSensitive(value) {
+			out = corespec.MarkSensitive(out)
+		}
+		return out
+	}
+	if !unmarked.Type().Equals(cty.String) {
+		return value
+	}
+	out := cty.StringVal(unmarked.AsString())
+	if corespec.IsSensitive(value) {
+		out = corespec.MarkSensitive(out)
+	}
+	return out
+}
+
+func isNullCtyValue(value cty.Value) bool {
+	if isAbsentCtyValue(value) {
+		return true
+	}
+	unmarked, _ := value.UnmarkDeep()
+	return unmarked.IsNull()
 }
 
 func qcCriteriaValue(value cty.Value) cty.Value {
@@ -544,6 +841,7 @@ func qcBlockType() cty.Type {
 		"permission":        cty.String,
 		"max_qc_rounds":     cty.Number,
 		"retry":             cty.List(retryBlockType),
+		"revise_triage":     cty.List(reviseTriageBlockType()),
 	})
 }
 
@@ -606,6 +904,81 @@ func optionalObjectValue(value cty.Value) cty.Value {
 		return cty.NullVal(cty.EmptyObject)
 	}
 	return value
+}
+
+func isAbsentCtyValue(value cty.Value) bool {
+	return value == cty.NilVal || value.Type().Equals(cty.NilType)
+}
+
+func optionalCtyValue(value cty.Value, expected cty.Type) cty.Value {
+	if isAbsentCtyValue(value) {
+		return cty.NullVal(expected)
+	}
+	if expected.Equals(cty.Number) {
+		return normalizedOptionalIntValue(value)
+	}
+	unmarked, marks := value.UnmarkDeepWithPaths()
+	if unmarked.IsNull() {
+		return cty.NullVal(expected).MarkWithPaths(marks)
+	}
+	if !unmarked.Type().Equals(expected) {
+		return value
+	}
+	return unmarked.MarkWithPaths(marks)
+}
+
+func optionalCtyString(value cty.Value, name string) (*string, error) {
+	if isAbsentCtyValue(value) {
+		return nil, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsKnown() {
+		return nil, fmt.Errorf("%s must be known during plan", name)
+	}
+	if !unmarked.Type().Equals(cty.String) {
+		return nil, fmt.Errorf("%s must be a string", name)
+	}
+	result := unmarked.AsString()
+	return &result, nil
+}
+
+func optionalCtyInt(value cty.Value, name string) (*int, error) {
+	if isAbsentCtyValue(value) {
+		return nil, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsKnown() {
+		return nil, fmt.Errorf("%s must be known during plan", name)
+	}
+	if !unmarked.Type().Equals(cty.Number) {
+		return nil, fmt.Errorf("%s must be a number", name)
+	}
+	integer, accuracy := unmarked.AsBigFloat().Int64()
+	if accuracy != big.Exact {
+		return nil, fmt.Errorf("%s must be a whole number", name)
+	}
+	result := int(integer)
+	return &result, nil
+}
+
+func optionalPositiveIntCtyValue(value cty.Value, name string) (int, error) {
+	parsed, err := optionalCtyInt(value, name)
+	if err != nil {
+		return 0, err
+	}
+	if parsed == nil {
+		return 0, nil
+	}
+	if *parsed <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return *parsed, nil
 }
 
 func optionalStringValue(value *string) cty.Value {
@@ -676,21 +1049,30 @@ type ToolUseBlock struct {
 }
 
 type QCBlock struct {
-	Criteria         cty.Value      `hcl:"criteria"`
-	Harness          cty.Value      `hcl:"harness,optional"`
-	ModelProvider    cty.Value      `hcl:"model_provider,optional"`
-	Model            *string        `hcl:"model,optional"`
-	ReasoningEffort  *string        `hcl:"reasoning_effort,optional"`
-	ToolIDs          []string       `hcl:"tool_ids,optional"`
-	ToolCallQuota    map[string]int `hcl:"tool_call_quota,optional"`
-	AllowedTools     []string       `hcl:"allowed_tools,optional"`
-	DisallowedTools  []string       `hcl:"disallowed_tools,optional"`
-	SkillDirectories []string       `hcl:"skill_directories,optional"`
-	Skills           []string       `hcl:"skills,optional"`
-	DisabledSkills   []string       `hcl:"disabled_skills,optional"`
-	Permission       *Permission    `hcl:"permission,optional"`
-	MaxQCRounds      *int           `hcl:"max_qc_rounds,optional"`
-	RetryBlocks      []RetryBlock   `hcl:"retry,block"`
+	Criteria           cty.Value           `hcl:"criteria"`
+	Harness            cty.Value           `hcl:"harness,optional"`
+	ModelProvider      cty.Value           `hcl:"model_provider,optional"`
+	Model              *string             `hcl:"model,optional"`
+	ReasoningEffort    *string             `hcl:"reasoning_effort,optional"`
+	ToolIDs            []string            `hcl:"tool_ids,optional"`
+	ToolCallQuota      map[string]int      `hcl:"tool_call_quota,optional"`
+	AllowedTools       []string            `hcl:"allowed_tools,optional"`
+	DisallowedTools    []string            `hcl:"disallowed_tools,optional"`
+	SkillDirectories   []string            `hcl:"skill_directories,optional"`
+	Skills             []string            `hcl:"skills,optional"`
+	DisabledSkills     []string            `hcl:"disabled_skills,optional"`
+	Permission         *Permission         `hcl:"permission,optional"`
+	MaxQCRounds        *int                `hcl:"max_qc_rounds,optional"`
+	RetryBlocks        []RetryBlock        `hcl:"retry,block"`
+	ReviseTriageBlocks []ReviseTriageBlock `hcl:"revise_triage,block"`
+}
+
+type ReviseTriageBlock struct {
+	ModelProvider   cty.Value `hcl:"model_provider,optional"`
+	Model           cty.Value `hcl:"model,optional"`
+	ReasoningEffort cty.Value `hcl:"reasoning_effort,optional"`
+	Timeout         cty.Value `hcl:"timeout,optional"`
+	MaxOutputTokens cty.Value `hcl:"max_output_tokens,optional"`
 }
 
 type CollectionQCBlock struct {
@@ -736,6 +1118,22 @@ func (b *ResearchBlock) toConfig() (Config, error) {
 	strictness := finalQCStrictnessValue(b.FinalQCStrictness)
 	if b.FinalQCStrictness != nil && *b.FinalQCStrictness == "" {
 		return Config{}, errors.New("final_qc_strictness must not be empty")
+	}
+	contextWindow, err := optionalPositiveIntCtyValue(b.ContextWindow, "context_window")
+	if err != nil {
+		return Config{}, err
+	}
+	autoCompactTokenLimit, err := optionalPositiveIntCtyValue(b.AutoCompactTokenLimit, "auto_compact_token_limit")
+	if err != nil {
+		return Config{}, err
+	}
+	readOnlyCallCap, err := optionalPositiveIntCtyValue(b.ReadOnlyCallCap, "read_only_call_cap")
+	if err != nil {
+		return Config{}, err
+	}
+	tolerations, err := decodeTolerations(b.Tolerations)
+	if err != nil {
+		return Config{}, err
 	}
 	var hclBlock *golden.HclBlock
 	if b.BaseBlock != nil {
@@ -785,7 +1183,13 @@ func (b *ResearchBlock) toConfig() (Config, error) {
 		CollectionBatchSizeSet:          b.CollectionBatchSize != nil,
 		MaxCollectionRounds:             defaultMaxCollectionRounds(b.MaxCollectionRounds),
 		MaxCollectionRoundsSet:          b.MaxCollectionRounds != nil,
-		Starlark:                        DefaultStarlarkConfig(),
+		ContextGovernor: ContextGovernorConfig{
+			ContextWindow:         contextWindow,
+			AutoCompactTokenLimit: autoCompactTokenLimit,
+			ReadOnlyCallCap:       readOnlyCallCap,
+		},
+		Tolerations: tolerations,
+		Starlark:    DefaultStarlarkConfig(),
 	}
 	if len(b.StarlarkBlocks) == 1 {
 		config.Starlark, err = b.StarlarkBlocks[0].config()
@@ -926,6 +1330,9 @@ func (b QCBlock) toConfig() (*QCConfig, error) {
 	if len(b.RetryBlocks) > 1 {
 		return nil, errors.New("qc must have at most one retry block")
 	}
+	if len(b.ReviseTriageBlocks) > 1 {
+		return nil, errors.New("qc must have at most one revise_triage block")
+	}
 	criteria, err := normalizeCriteria(b.Criteria, "qc")
 	if err != nil {
 		return nil, err
@@ -961,7 +1368,52 @@ func (b QCBlock) toConfig() (*QCConfig, error) {
 			return nil, err
 		}
 	}
+	if len(b.ReviseTriageBlocks) == 1 {
+		config.ReviseTriage, err = b.ReviseTriageBlocks[0].toConfig()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return config, nil
+}
+
+func (b ReviseTriageBlock) toConfig() (*ReviseTriageConfig, error) {
+	timeout := DefaultReviseTriageTimeout
+	timeoutValue, err := optionalCtyString(b.Timeout, "revise_triage timeout")
+	if err != nil {
+		return nil, err
+	}
+	if timeoutValue != nil {
+		parsed, err := time.ParseDuration(*timeoutValue)
+		if err != nil {
+			return nil, fmt.Errorf("revise_triage timeout must be a go duration: %w", err)
+		}
+		timeout = parsed
+	}
+	maxOutputTokens := DefaultReviseTriageMaxOutputTokens
+	maxOutputTokensValue, err := optionalCtyInt(b.MaxOutputTokens, "revise_triage max_output_tokens")
+	if err != nil {
+		return nil, err
+	}
+	if maxOutputTokensValue != nil {
+		maxOutputTokens = *maxOutputTokensValue
+	}
+	model, err := optionalCtyString(b.Model, "revise_triage model")
+	if err != nil {
+		return nil, err
+	}
+	reasoningEffort, err := optionalCtyString(b.ReasoningEffort, "revise_triage reasoning_effort")
+	if err != nil {
+		return nil, err
+	}
+	return &ReviseTriageConfig{
+		ModelProvider:    b.ModelProvider,
+		ModelProviderRef: staticOptionalRef(nil, "model_provider", b.ModelProvider),
+		Model:            model,
+		ReasoningEffort:  reasoningEffort,
+		Timeout:          timeout,
+		MaxOutputTokens:  maxOutputTokens,
+	}, nil
 }
 
 func (b CollectionQCBlock) toConfig() (*CollectionQCConfig, error) {
@@ -1067,6 +1519,206 @@ func optionalDuration(value *string, name string) (*time.Duration, error) {
 		return nil, fmt.Errorf("%s must be a go duration: %w", name, err)
 	}
 	return &result, nil
+}
+
+func decodeTolerations(value cty.Value) ([]TolerationConfig, error) {
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return nil, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsWhollyKnown() {
+		return nil, errors.New("tolerations must be wholly known during plan")
+	}
+	if !unmarked.Type().IsListType() && !unmarked.Type().IsTupleType() && !unmarked.Type().IsSetType() {
+		return nil, errors.New("tolerations must be a list of objects")
+	}
+	result := make([]TolerationConfig, 0, unmarked.LengthInt())
+	for index, element := range unmarked.AsValueSlice() {
+		toleration, err := decodeToleration(element, index)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, toleration)
+	}
+	return result, nil
+}
+
+func decodeToleration(value cty.Value, index int) (TolerationConfig, error) {
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return TolerationConfig{}, fmt.Errorf("tolerations[%d] must be an object", index)
+	}
+	attributes := unmarked.AsValueMap()
+	for name := range attributes {
+		switch name {
+		case "key", "operator", "value", "effect":
+		default:
+			return TolerationConfig{}, fmt.Errorf("tolerations[%d] contains unsupported attribute %q", index, name)
+		}
+	}
+	key, keyPresent, err := tolerationString(attributes, index, "key")
+	if err != nil {
+		return TolerationConfig{}, err
+	}
+	if !keyPresent || strings.TrimSpace(key) == "" {
+		return TolerationConfig{}, fmt.Errorf("tolerations[%d] key must not be empty", index)
+	}
+	operator, operatorPresent, err := tolerationString(attributes, index, "operator")
+	if err != nil {
+		return TolerationConfig{}, err
+	}
+	if !operatorPresent {
+		operator = "Equal"
+	}
+	valueField, valuePresent, err := tolerationString(attributes, index, "value")
+	if err != nil {
+		return TolerationConfig{}, err
+	}
+	switch operator {
+	case "Equal":
+		if !valuePresent || valueField == "" {
+			return TolerationConfig{}, fmt.Errorf("tolerations[%d] value is required for Equal operator", index)
+		}
+	case "Exists":
+		if valuePresent && valueField != "" {
+			return TolerationConfig{}, fmt.Errorf("tolerations[%d] value must be empty for Exists operator", index)
+		}
+	default:
+		return TolerationConfig{}, fmt.Errorf("tolerations[%d] operator must be Equal or Exists", index)
+	}
+	effect, effectPresent, err := tolerationString(attributes, index, "effect")
+	if err != nil {
+		return TolerationConfig{}, err
+	}
+	if !effectPresent || (effect != "NoSchedule" && effect != "PreferNoSchedule" && effect != "NoExecute") {
+		return TolerationConfig{}, fmt.Errorf("tolerations[%d] effect must be NoSchedule, PreferNoSchedule, or NoExecute", index)
+	}
+	return TolerationConfig{Key: key, Operator: operator, Value: valueField, Effect: effect}, nil
+}
+
+func validatePartialTolerations(value cty.Value) error {
+	if isAbsentCtyValue(value) {
+		return nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() {
+		return nil
+	}
+	if !unmarked.Type().IsListType() && !unmarked.Type().IsTupleType() && !unmarked.Type().IsSetType() {
+		return errors.New("tolerations must be a list of objects")
+	}
+	if unmarked.IsWhollyKnown() {
+		_, err := decodeTolerations(value)
+		return err
+	}
+	index := 0
+	iterator := unmarked.ElementIterator()
+	for iterator.Next() {
+		_, element := iterator.Element()
+		if err := validatePartialTolerationElement(element, index); err != nil {
+			return err
+		}
+		index++
+	}
+	return nil
+}
+
+func validatePartialTolerationElement(value cty.Value, index int) error {
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.IsKnown() {
+		return nil
+	}
+	if unmarked.IsNull() || (!unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType()) {
+		return fmt.Errorf("tolerations[%d] must be an object", index)
+	}
+	attributes := unmarked.AsValueMap()
+	for name := range attributes {
+		switch name {
+		case "key", "operator", "value", "effect":
+		default:
+			return fmt.Errorf("tolerations[%d] contains unsupported attribute %q", index, name)
+		}
+	}
+	for _, name := range []string{"key", "operator", "value", "effect"} {
+		field, exists := attributes[name]
+		if !exists {
+			continue
+		}
+		fieldUnmarked, _ := field.UnmarkDeep()
+		if !fieldUnmarked.IsKnown() || fieldUnmarked.IsNull() {
+			continue
+		}
+		if !fieldUnmarked.Type().Equals(cty.String) {
+			return fmt.Errorf("tolerations[%d] %s must be a string", index, name)
+		}
+	}
+	key, keyKnown, keyPresent := tolerationKnownString(attributes, "key")
+	if !keyPresent {
+		return fmt.Errorf("tolerations[%d] key must not be empty", index)
+	}
+	if keyKnown && strings.TrimSpace(key) == "" {
+		return fmt.Errorf("tolerations[%d] key must not be empty", index)
+	}
+	operator, operatorKnown, operatorPresent := tolerationKnownString(attributes, "operator")
+	if !operatorPresent {
+		operator, operatorKnown = "Equal", true
+	}
+	valueField, valueKnown, valuePresent := tolerationKnownString(attributes, "value")
+	if operatorKnown {
+		switch operator {
+		case "Equal":
+			if !valuePresent || (valueKnown && valueField == "") {
+				return fmt.Errorf("tolerations[%d] value is required for Equal operator", index)
+			}
+		case "Exists":
+			if valueKnown && valueField != "" {
+				return fmt.Errorf("tolerations[%d] value must be empty for Exists operator", index)
+			}
+		default:
+			return fmt.Errorf("tolerations[%d] operator must be Equal or Exists", index)
+		}
+	}
+	effect, effectKnown, effectPresent := tolerationKnownString(attributes, "effect")
+	if !effectPresent {
+		return fmt.Errorf("tolerations[%d] effect must be NoSchedule, PreferNoSchedule, or NoExecute", index)
+	}
+	if effectKnown && effect != "NoSchedule" && effect != "PreferNoSchedule" && effect != "NoExecute" {
+		return fmt.Errorf("tolerations[%d] effect must be NoSchedule, PreferNoSchedule, or NoExecute", index)
+	}
+	return nil
+}
+
+func tolerationKnownString(attributes map[string]cty.Value, name string) (string, bool, bool) {
+	value, exists := attributes[name]
+	if !exists {
+		return "", false, false
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return "", true, true
+	}
+	if !unmarked.IsKnown() || !unmarked.Type().Equals(cty.String) {
+		return "", false, true
+	}
+	return unmarked.AsString(), true, true
+}
+
+func tolerationString(attributes map[string]cty.Value, index int, name string) (string, bool, error) {
+	value, exists := attributes[name]
+	if !exists {
+		return "", false, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return "", true, nil
+	}
+	if !unmarked.IsKnown() || !unmarked.Type().Equals(cty.String) {
+		return "", false, fmt.Errorf("tolerations[%d] %s must be a string", index, name)
+	}
+	return unmarked.AsString(), true, nil
 }
 
 func optionalSeconds(value *int, name string) (*time.Duration, error) {
@@ -1184,6 +1836,8 @@ func cloneConfig(config Config) Config {
 	result.CollectionSkills = slices.Clone(config.CollectionSkills)
 	result.CollectionDisabledSkills = slices.Clone(config.CollectionDisabledSkills)
 	result.MaxCollectionRounds = clonePointer(config.MaxCollectionRounds)
+	result.ContextGovernor = config.ContextGovernor
+	result.Tolerations = slices.Clone(config.Tolerations)
 	result.Artifacts = slices.Clone(config.Artifacts)
 	result.Imports = slices.Clone(config.Imports)
 	if config.QC != nil {
@@ -1202,6 +1856,12 @@ func cloneConfig(config Config) Config {
 		qc.SkillDirectories = slices.Clone(config.QC.SkillDirectories)
 		qc.Skills = slices.Clone(config.QC.Skills)
 		qc.DisabledSkills = slices.Clone(config.QC.DisabledSkills)
+		if config.QC.ReviseTriage != nil {
+			triage := *config.QC.ReviseTriage
+			triage.Model = clonePointer(config.QC.ReviseTriage.Model)
+			triage.ReasoningEffort = clonePointer(config.QC.ReviseTriage.ReasoningEffort)
+			qc.ReviseTriage = &triage
+		}
 		result.QC = &qc
 	}
 	if config.CollectionQC != nil {

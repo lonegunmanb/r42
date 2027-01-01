@@ -21,6 +21,13 @@ const (
 	DefaultCollectionBatchSize   = 10
 	DefaultMaxCollectionRounds   = 10
 	DefaultCollectionQCCriterion = "The registered evidence artifacts must provide sufficient evidence to answer the research task."
+
+	DefaultReviseTriageTimeout         = 60 * time.Second
+	DefaultReviseTriageMaxOutputTokens = 2048
+	MinReviseTriageTimeout             = 5 * time.Second
+	MaxReviseTriageTimeout             = 5 * time.Minute
+	MinReviseTriageMaxOutputTokens     = 256
+	MaxReviseTriageMaxOutputTokens     = 16384
 )
 
 var collectionBlockedBuiltIns = []string{
@@ -111,6 +118,8 @@ type Config struct {
 	MaxCollectionRounds             *int
 	MaxCollectionRoundsSet          bool
 	CollectionQC                    *CollectionQCConfig
+	ContextGovernor                 ContextGovernorConfig
+	Tolerations                     []TolerationConfig
 	Starlark                        StarlarkConfig
 }
 
@@ -194,6 +203,12 @@ func (c Config) Validate() error {
 		starlark = DefaultStarlarkConfig()
 	}
 	if err := starlark.validate(); err != nil {
+		return err
+	}
+	if err := c.ContextGovernor.Validate(); err != nil {
+		return fmt.Errorf("research: %w", err)
+	}
+	if err := validateTolerations(c.Tolerations); err != nil {
 		return err
 	}
 	if err := validateFinalQCStrictness(defaultFinalQCStrictness(c.FinalQCStrictness)); err != nil {
@@ -318,6 +333,9 @@ func (c Config) Validate() error {
 	}
 	if c.QC != nil {
 		if err := c.QC.Validate(); err != nil {
+			return err
+		}
+		if err := c.validateReviseTriageProvider(); err != nil {
 			return err
 		}
 	}
@@ -619,6 +637,117 @@ type QCConfig struct {
 	DisabledSkills     []string
 	Permission         *Permission
 	MaxRounds          int
+	ReviseTriage       *ReviseTriageConfig
+}
+
+// ReviseTriageConfig configures the optional Final QC revise_triage block.
+type ReviseTriageConfig struct {
+	ModelProvider    cty.Value
+	ModelProviderRef r42config.OptionalRef
+	Model            *string
+	ReasoningEffort  *string
+	Timeout          time.Duration
+	MaxOutputTokens  int
+}
+
+func (c ReviseTriageConfig) Validate() error {
+	if err := validateOptionalProviderReference(c.ModelProvider, "revise_triage model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.ModelProviderRef, "provider", "model_provider.", "revise_triage model_provider"); err != nil {
+		return err
+	}
+	if c.Model != nil && strings.TrimSpace(*c.Model) == "" {
+		return errors.New("revise_triage model must not be empty")
+	}
+	if c.ReasoningEffort != nil {
+		switch *c.ReasoningEffort {
+		case "low", "medium", "high":
+		default:
+			return errors.New("revise_triage reasoning_effort must be low, medium, or high")
+		}
+	}
+	if c.Timeout < MinReviseTriageTimeout || c.Timeout > MaxReviseTriageTimeout {
+		return errors.New("revise_triage timeout must be between 5s and 5m")
+	}
+	if c.MaxOutputTokens < MinReviseTriageMaxOutputTokens || c.MaxOutputTokens > MaxReviseTriageMaxOutputTokens {
+		return errors.New("revise_triage max_output_tokens must be between 256 and 16384")
+	}
+	return nil
+}
+
+// ContextGovernorConfig tunes the session context window and read-only quota.
+type ContextGovernorConfig struct {
+	ContextWindow         int `json:"context_window,omitempty"`
+	AutoCompactTokenLimit int `json:"auto_compact_token_limit,omitempty"`
+	ReadOnlyCallCap       int `json:"read_only_call_cap,omitempty"`
+}
+
+func (c ContextGovernorConfig) Validate() error {
+	if c.ContextWindow < 0 {
+		return errors.New("context_window must be positive")
+	}
+	if c.AutoCompactTokenLimit < 0 {
+		return errors.New("auto_compact_token_limit must be positive")
+	}
+	if c.ReadOnlyCallCap < 0 {
+		return errors.New("read_only_call_cap must be positive")
+	}
+	if c.ContextWindow > 0 && c.AutoCompactTokenLimit > 0 && c.AutoCompactTokenLimit >= c.ContextWindow {
+		return errors.New("auto_compact_token_limit must be less than context_window")
+	}
+	return nil
+}
+
+// TolerationConfig mirrors a single scheduling toleration entry.
+type TolerationConfig struct {
+	Key      string `json:"key"`
+	Operator string `json:"operator"`
+	Value    string `json:"value,omitempty"`
+	Effect   string `json:"effect"`
+}
+
+func validateTolerations(tolerations []TolerationConfig) error {
+	for index, toleration := range tolerations {
+		if strings.TrimSpace(toleration.Key) == "" {
+			return fmt.Errorf("tolerations[%d] key must not be empty", index)
+		}
+		switch toleration.Operator {
+		case "Equal":
+			if toleration.Value == "" {
+				return fmt.Errorf("tolerations[%d] value is required for Equal operator", index)
+			}
+		case "Exists":
+			if toleration.Value != "" {
+				return fmt.Errorf("tolerations[%d] value must be empty for Exists operator", index)
+			}
+		default:
+			return fmt.Errorf("tolerations[%d] operator must be Equal or Exists", index)
+		}
+		switch toleration.Effect {
+		case "NoSchedule", "PreferNoSchedule", "NoExecute":
+		default:
+			return fmt.Errorf("tolerations[%d] effect must be NoSchedule, PreferNoSchedule, or NoExecute", index)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateReviseTriageProvider() error {
+	if c.QC == nil || c.QC.ReviseTriage == nil {
+		return nil
+	}
+	ref := effectiveOptionalRef(c.QC.ReviseTriage.ModelProvider, c.QC.ReviseTriage.ModelProviderRef)
+	if ref.State == r42config.RefUnset {
+		ref = effectiveOptionalRef(c.QC.ModelProvider, c.QC.ModelProviderRef)
+	}
+	if ref.State == r42config.RefUnset {
+		ref = effectiveOptionalRef(c.ModelProvider, c.ModelProviderRef)
+	}
+	if ref.State == r42config.RefExplicitNull {
+		return errors.New("revise_triage model_provider cannot be explicitly null")
+	}
+	return nil
 }
 
 func (c QCConfig) Validate() error {
@@ -659,6 +788,11 @@ func (c QCConfig) Validate() error {
 	}
 	if err := c.Retry.Validate(); err != nil {
 		return fmt.Errorf("qc retry: %w", err)
+	}
+	if c.ReviseTriage != nil {
+		if err := c.ReviseTriage.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

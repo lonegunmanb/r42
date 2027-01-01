@@ -35,6 +35,7 @@ type ResearchPlan struct {
 	Provider             *provider.Config
 	CollectionProvider   *provider.Config
 	QCProvider           *provider.Config
+	ReviseTriageProvider *provider.Config
 	CollectionQCProvider *provider.Config
 	Expression           string
 	ModuleScope          string
@@ -76,65 +77,71 @@ type RootExecutionSnapshot struct {
 }
 
 type researchSnapshot struct {
-	Expression                      string                       `json:"expression,omitempty"`
-	ModuleScope                     string                       `json:"module_scope,omitempty"`
-	Providers                       map[string]*providerSnapshot `json:"providers,omitempty"`
-	RootProviders                   map[string]*providerSnapshot `json:"root_providers,omitempty"`
-	Sandbox                         *sandbox.Spec                `json:"sandbox,omitempty"`
-	Harness                         *harness.Spec                `json:"harness,omitempty"`
-	CollectionPhase                 *PhaseExecutionSpec          `json:"collection_phase,omitempty"`
-	CollectionQCPhase               *PhaseExecutionSpec          `json:"collection_qc_phase,omitempty"`
-	QCPhase                         *PhaseExecutionSpec          `json:"qc_phase,omitempty"`
-	SandboxRef                      config.OptionalRef           `json:"sandbox_ref,omitzero"`
-	HarnessRef                      config.OptionalRef           `json:"harness_ref,omitzero"`
-	ModelProviderRef                config.OptionalRef           `json:"model_provider_ref,omitzero"`
-	CollectionModelProviderRef      config.OptionalRef           `json:"collection_model_provider_ref,omitzero"`
-	Collection                      *collectionSnapshot          `json:"collection,omitempty"`
-	RootDefaultsCatalog             *config.RootDefaultsCatalog  `json:"root_defaults_catalog,omitempty"`
-	Sandboxes                       map[string]sandbox.Spec      `json:"sandboxes,omitempty"`
-	RootSandboxes                   map[string]sandbox.Spec      `json:"root_sandboxes,omitempty"`
-	Harnesses                       map[string]harness.Spec      `json:"harnesses,omitempty"`
-	RootHarnesses                   map[string]harness.Spec      `json:"root_harnesses,omitempty"`
-	PhaseMode                       researchspec.PhaseMode       `json:"phase_mode,omitempty"`
-	Model                           string                       `json:"model"`
-	Profile                         string                       `json:"profile,omitempty"`
-	ReasoningEffort                 *string                      `json:"reasoning_effort,omitempty"`
-	SystemPrompt                    string                       `json:"system_prompt"`
-	FinalQCStrictness               string                       `json:"final_qc_strictness,omitempty"`
-	Prompt                          *string                      `json:"prompt,omitempty"`
-	MaxProtocolAttempts             int                          `json:"max_protocol_attempts"`
-	TimeoutNanoseconds              *int64                       `json:"timeout_nanoseconds,omitempty"`
-	Retry                           provider.RetryOverride       `json:"retry"`
-	Policy                          policySnapshot               `json:"policy"`
-	Artifacts                       []researchspec.Artifact      `json:"artifacts"`
-	Imports                         []importArtifactSnapshot     `json:"imports,omitempty"`
-	ToolUses                        []toolUseSnapshot            `json:"tool_uses,omitempty"`
-	QC                              *qcSnapshot                  `json:"qc,omitempty"`
-	Provider                        *providerSnapshot            `json:"provider,omitempty"`
-	CollectionProvider              *providerSnapshot            `json:"collection_provider,omitempty"`
-	TerminateToolID                 *string                      `json:"terminate_tool_id,omitempty"`
-	TerminateToolIDSet              bool                         `json:"terminate_tool_id_set,omitempty"`
-	QCProvider                      *providerSnapshot            `json:"qc_provider,omitempty"`
-	CollectionToolIDs               []string                     `json:"collection_tool_ids,omitempty"`
-	CollectionMCPToolIDs            []string                     `json:"collection_mcp_tool_ids,omitempty"`
-	CollectionMCPResourceIDs        []string                     `json:"collection_mcp_resource_ids,omitempty"`
-	MCPServers                      []mcp.Config                 `json:"mcp_servers,omitempty"`
-	MCPTools                        mcp.ToolRegistry             `json:"mcp_tools,omitempty"`
-	MCPResources                    mcp.ResourceRegistry         `json:"mcp_resources,omitempty"`
-	CollectionAllowedBuiltinTools   []string                     `json:"collection_allowed_builtin_tools,omitempty"`
-	CollectionQCAllowedBuiltinTools []string                     `json:"collection_qc_allowed_builtin_tools,omitempty"`
-	ResearchAllowedBuiltinTools     []string                     `json:"research_allowed_builtin_tools,omitempty"`
-	FinalQCAllowedBuiltinTools      []string                     `json:"final_qc_allowed_builtin_tools,omitempty"`
-	CollectionSkillDirectories      []string                     `json:"collection_skill_directories,omitempty"`
-	CollectionSkills                []string                     `json:"collection_skills,omitempty"`
-	CollectionDisabledSkills        []string                     `json:"collection_disabled_skills,omitempty"`
-	CollectionBatchSize             int                          `json:"collection_batch_size,omitempty"`
-	CollectionBatchSizeSet          bool                         `json:"collection_batch_size_set,omitempty"`
-	MaxCollectionRounds             *int                         `json:"max_collection_rounds,omitempty"`
-	MaxCollectionRoundsSet          bool                         `json:"max_collection_rounds_set,omitempty"`
-	CollectionQC                    *collectionQCSnapshot        `json:"collection_qc,omitempty"`
-	CollectionQCProvider            *providerSnapshot            `json:"collection_qc_provider,omitempty"`
-	Starlark                        researchspec.StarlarkConfig  `json:"starlark"`
+	Expression                      string                                       `json:"expression,omitempty"`
+	ModuleScope                     string                                       `json:"module_scope,omitempty"`
+	Providers                       map[string]*providerSnapshot                 `json:"providers,omitempty"`
+	RootProviders                   map[string]*providerSnapshot                 `json:"root_providers,omitempty"`
+	Sandbox                         *sandbox.Spec                                `json:"sandbox,omitempty"`
+	Harness                         *harness.Spec                                `json:"harness,omitempty"`
+	CollectionPhase                 *PhaseExecutionSpec                          `json:"collection_phase,omitempty"`
+	CollectionQCPhase               *PhaseExecutionSpec                          `json:"collection_qc_phase,omitempty"`
+	QCPhase                         *PhaseExecutionSpec                          `json:"qc_phase,omitempty"`
+	SandboxRef                      config.OptionalRef                           `json:"sandbox_ref,omitzero"`
+	HarnessRef                      config.OptionalRef                           `json:"harness_ref,omitzero"`
+	ModelProviderRef                config.OptionalRef                           `json:"model_provider_ref,omitzero"`
+	CollectionModelProviderRef      config.OptionalRef                           `json:"collection_model_provider_ref,omitzero"`
+	Collection                      *collectionSnapshot                          `json:"collection,omitempty"`
+	RootDefaultsCatalog             *config.RootDefaultsCatalog                  `json:"root_defaults_catalog,omitempty"`
+	Sandboxes                       map[string]sandbox.Spec                      `json:"sandboxes,omitempty"`
+	RootSandboxes                   map[string]sandbox.Spec                      `json:"root_sandboxes,omitempty"`
+	Harnesses                       map[string]harness.Spec                      `json:"harnesses,omitempty"`
+	RootHarnesses                   map[string]harness.Spec                      `json:"root_harnesses,omitempty"`
+	PhaseMode                       researchspec.PhaseMode                       `json:"phase_mode,omitempty"`
+	Model                           string                                       `json:"model"`
+	Profile                         string                                       `json:"profile,omitempty"`
+	ReasoningEffort                 *string                                      `json:"reasoning_effort,omitempty"`
+	SystemPrompt                    string                                       `json:"system_prompt"`
+	FinalQCStrictness               string                                       `json:"final_qc_strictness,omitempty"`
+	Prompt                          *string                                      `json:"prompt,omitempty"`
+	MaxProtocolAttempts             int                                          `json:"max_protocol_attempts"`
+	TimeoutNanoseconds              *int64                                       `json:"timeout_nanoseconds,omitempty"`
+	Retry                           provider.RetryOverride                       `json:"retry"`
+	Policy                          policySnapshot                               `json:"policy"`
+	Artifacts                       []researchspec.Artifact                      `json:"artifacts"`
+	Imports                         []importArtifactSnapshot                     `json:"imports,omitempty"`
+	ToolUses                        []toolUseSnapshot                            `json:"tool_uses,omitempty"`
+	QC                              *qcSnapshot                                  `json:"qc,omitempty"`
+	Provider                        *providerSnapshot                            `json:"provider,omitempty"`
+	CollectionProvider              *providerSnapshot                            `json:"collection_provider,omitempty"`
+	TerminateToolID                 *string                                      `json:"terminate_tool_id,omitempty"`
+	TerminateToolIDSet              bool                                         `json:"terminate_tool_id_set,omitempty"`
+	QCProvider                      *providerSnapshot                            `json:"qc_provider,omitempty"`
+	ReviseTriageProvider            *providerSnapshot                            `json:"revise_triage_provider,omitempty"`
+	ReviseTriageProjection          *researchspec.ReviseTriageProviderProjection `json:"revise_triage_projection,omitempty"`
+	CollectionToolIDs               []string                                     `json:"collection_tool_ids,omitempty"`
+	CollectionMCPToolIDs            []string                                     `json:"collection_mcp_tool_ids,omitempty"`
+	CollectionMCPResourceIDs        []string                                     `json:"collection_mcp_resource_ids,omitempty"`
+	MCPServers                      []mcp.Config                                 `json:"mcp_servers,omitempty"`
+	MCPTools                        mcp.ToolRegistry                             `json:"mcp_tools,omitempty"`
+	MCPResources                    mcp.ResourceRegistry                         `json:"mcp_resources,omitempty"`
+	CollectionAllowedBuiltinTools   []string                                     `json:"collection_allowed_builtin_tools,omitempty"`
+	CollectionQCAllowedBuiltinTools []string                                     `json:"collection_qc_allowed_builtin_tools,omitempty"`
+	ResearchAllowedBuiltinTools     []string                                     `json:"research_allowed_builtin_tools,omitempty"`
+	FinalQCAllowedBuiltinTools      []string                                     `json:"final_qc_allowed_builtin_tools,omitempty"`
+	CollectionSkillDirectories      []string                                     `json:"collection_skill_directories,omitempty"`
+	CollectionSkills                []string                                     `json:"collection_skills,omitempty"`
+	CollectionDisabledSkills        []string                                     `json:"collection_disabled_skills,omitempty"`
+	CollectionBatchSize             int                                          `json:"collection_batch_size,omitempty"`
+	CollectionBatchSizeSet          bool                                         `json:"collection_batch_size_set,omitempty"`
+	MaxCollectionRounds             *int                                         `json:"max_collection_rounds,omitempty"`
+	MaxCollectionRoundsSet          bool                                         `json:"max_collection_rounds_set,omitempty"`
+	ContextWindow                   int                                          `json:"context_window,omitempty"`
+	AutoCompactTokenLimit           int                                          `json:"auto_compact_token_limit,omitempty"`
+	ReadOnlyCallCap                 int                                          `json:"read_only_call_cap,omitempty"`
+	Tolerations                     []researchspec.TolerationConfig              `json:"tolerations,omitempty"`
+	CollectionQC                    *collectionQCSnapshot                        `json:"collection_qc,omitempty"`
+	CollectionQCProvider            *providerSnapshot                            `json:"collection_qc_provider,omitempty"`
+	Starlark                        researchspec.StarlarkConfig                  `json:"starlark"`
 }
 
 type toolUseSnapshot struct {
@@ -203,6 +210,15 @@ type qcSnapshot struct {
 	MaxRounds          int                      `json:"max_rounds"`
 	HarnessRef         config.OptionalRef       `json:"harness_ref,omitzero"`
 	ModelProviderRef   config.OptionalRef       `json:"model_provider_ref,omitzero"`
+	ReviseTriage       *reviseTriageSnapshot    `json:"revise_triage,omitempty"`
+}
+
+type reviseTriageSnapshot struct {
+	Model              *string            `json:"model,omitempty"`
+	ReasoningEffort    *string            `json:"reasoning_effort,omitempty"`
+	TimeoutNanoseconds int64              `json:"timeout_nanoseconds,omitempty"`
+	MaxOutputTokens    int                `json:"max_output_tokens,omitempty"`
+	ModelProviderRef   config.OptionalRef `json:"model_provider_ref,omitzero"`
 }
 
 type providerSnapshot struct {
@@ -250,11 +266,15 @@ func EncodeResearchPlan(
 		mcpResources := BuildMCPResourceRegistry(planning)
 		harnesses := snapshotHarnesses(planning)
 		sensitive = sensitive || mcpToolRegistrySensitive(mcpTools) || mcpResourceRegistrySensitive(mcpResources) ||
-			harnessTableSensitive(HarnessSensitivity(planning))
+			harnessTableSensitive(HarnessSensitivity(planning)) || block.SensitiveFields()
+		projection, projectionErr := researchspec.ExtractReviseTriageProviderProjection(block.PlannedTaskValue())
+		if projectionErr != nil {
+			return cty.NilVal, projectionErr
+		}
 		encoded, err := json.Marshal(researchSnapshot{
 			Expression: expression, ModuleScope: moduleScope, Providers: providers,
 			Sandboxes: snapshotSandboxes(planning), Harnesses: harnesses,
-			MCPTools: mcpTools, MCPResources: mcpResources,
+			MCPTools: mcpTools, MCPResources: mcpResources, ReviseTriageProjection: projection,
 		})
 		if err != nil {
 			return cty.NilVal, fmt.Errorf("encode deferred research plan: %w", err)
@@ -287,7 +307,7 @@ func EncodeResearchPlan(
 	if err != nil {
 		return cty.NilVal, err
 	}
-	sensitive := providerSensitive || mcpServersSensitive(mcpServers) || harnessTableSensitive(HarnessSensitivity(planning))
+	sensitive := providerSensitive || mcpServersSensitive(mcpServers) || harnessTableSensitive(HarnessSensitivity(planning)) || block.SensitiveFields()
 	providerConfig, _, err := providerSnapshotForReference(config.ModelProvider, providers, providerSensitivity, moduleScope)
 	if err != nil {
 		return cty.NilVal, err
@@ -339,6 +359,10 @@ func EncodeResearchPlan(
 		CollectionBatchSizeSet:          config.CollectionBatchSizeSet,
 		MaxCollectionRounds:             clonePointer(config.MaxCollectionRounds),
 		MaxCollectionRoundsSet:          config.MaxCollectionRoundsSet,
+		ContextWindow:                   config.ContextGovernor.ContextWindow,
+		AutoCompactTokenLimit:           config.ContextGovernor.AutoCompactTokenLimit,
+		ReadOnlyCallCap:                 config.ContextGovernor.ReadOnlyCallCap,
+		Tolerations:                     slices.Clone(config.Tolerations),
 		Starlark:                        config.Starlark,
 	}
 	if config.Collection != nil {
@@ -384,6 +408,23 @@ func EncodeResearchPlan(
 			MaxRounds:        config.QC.MaxRounds,
 			HarnessRef:       config.QC.HarnessRef,
 			ModelProviderRef: config.QC.ModelProviderRef,
+		}
+		if config.QC.ReviseTriage != nil {
+			snapshot.QC.ReviseTriage = &reviseTriageSnapshot{
+				Model:              clonePointer(config.QC.ReviseTriage.Model),
+				ReasoningEffort:    clonePointer(config.QC.ReviseTriage.ReasoningEffort),
+				TimeoutNanoseconds: int64(config.QC.ReviseTriage.Timeout),
+				MaxOutputTokens:    config.QC.ReviseTriage.MaxOutputTokens,
+				ModelProviderRef:   config.QC.ReviseTriage.ModelProviderRef,
+			}
+			var reviseTriageSensitive bool
+			snapshot.ReviseTriageProvider, reviseTriageSensitive, err = providerSnapshotForReference(
+				config.QC.ReviseTriage.ModelProvider, providers, providerSensitivity, moduleScope,
+			)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			sensitive = sensitive || reviseTriageSensitive
 		}
 		var qcSensitive bool
 		snapshot.QCProvider, qcSensitive, err = providerSnapshotForReference(config.QC.ModelProvider, providers, providerSensitivity, moduleScope)
@@ -434,25 +475,6 @@ func DecodeResearchPlan(value cty.Value) (ResearchPlan, error) {
 	if err != nil {
 		return ResearchPlan{}, err
 	}
-	if snapshot.Expression != "" {
-		return ResearchPlan{
-			Expression:          snapshot.Expression,
-			ModuleScope:         snapshot.ModuleScope,
-			Providers:           restoreProviders(snapshot.Providers),
-			RootProviders:       restoreProviders(snapshot.RootProviders),
-			RootDefaultsCatalog: rootCatalogValue(snapshot.RootDefaultsCatalog),
-			Sandboxes:           cloneSandboxSpecs(snapshot.Sandboxes),
-			RootSandboxes:       cloneSandboxSpecs(snapshot.RootSandboxes),
-			Harnesses:           cloneHarnessSpecs(snapshot.Harnesses),
-			RootHarnesses:       cloneHarnessSpecs(snapshot.RootHarnesses),
-			MCPTools:            snapshot.MCPTools.Clone(),
-			MCPResources:        snapshot.MCPResources.Clone(),
-		}, nil
-	}
-	configValue, err := decodeResearchConfig(snapshot)
-	if err != nil {
-		return ResearchPlan{}, err
-	}
 	providerCache := make(map[string]*provider.Config)
 	restorePhaseProvider := func(snapshot *providerSnapshot) *provider.Config {
 		if snapshot == nil {
@@ -469,12 +491,33 @@ func DecodeResearchPlan(value cty.Value) (ResearchPlan, error) {
 		}
 		return restoreProvider(snapshot)
 	}
+	if snapshot.Expression != "" {
+		return ResearchPlan{
+			Expression:           snapshot.Expression,
+			ModuleScope:          snapshot.ModuleScope,
+			Providers:            restoreProviders(snapshot.Providers),
+			RootProviders:        restoreProviders(snapshot.RootProviders),
+			RootDefaultsCatalog:  rootCatalogValue(snapshot.RootDefaultsCatalog),
+			Sandboxes:            cloneSandboxSpecs(snapshot.Sandboxes),
+			RootSandboxes:        cloneSandboxSpecs(snapshot.RootSandboxes),
+			Harnesses:            cloneHarnessSpecs(snapshot.Harnesses),
+			RootHarnesses:        cloneHarnessSpecs(snapshot.RootHarnesses),
+			MCPTools:             snapshot.MCPTools.Clone(),
+			MCPResources:         snapshot.MCPResources.Clone(),
+			ReviseTriageProvider: restorePhaseProvider(snapshot.ReviseTriageProvider),
+		}, nil
+	}
+	configValue, err := decodeResearchConfig(snapshot)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
 	return ResearchPlan{
 		Config:               configValue,
 		ModuleScope:          snapshot.ModuleScope,
 		Provider:             restorePhaseProvider(snapshot.Provider),
 		CollectionProvider:   restorePhaseProvider(snapshot.CollectionProvider),
 		QCProvider:           restorePhaseProvider(snapshot.QCProvider),
+		ReviseTriageProvider: restorePhaseProvider(snapshot.ReviseTriageProvider),
 		CollectionQCProvider: restorePhaseProvider(snapshot.CollectionQCProvider),
 		Sandbox:              restoreSandboxSpec(snapshot.Sandbox),
 		Harness:              restoreHarnessSpec(snapshot.Harness),
@@ -501,13 +544,19 @@ func decodeResearchConfig(snapshot researchSnapshot) (researchspec.Config, error
 		SystemPrompt: snapshot.SystemPrompt, FinalQCStrictness: snapshot.FinalQCStrictness, Prompt: clonePointer(snapshot.Prompt),
 		MaxProtocolAttempts: snapshot.MaxProtocolAttempts, Timeout: nanosecondsDuration(snapshot.TimeoutNanoseconds),
 		Retry: snapshot.Retry, Policy: restorePolicy(snapshot.Policy),
-		Artifacts:                       slices.Clone(snapshot.Artifacts),
-		TerminateToolID:                 clonePointer(snapshot.TerminateToolID),
-		TerminateToolIDSet:              snapshot.TerminateToolIDSet,
-		CollectionBatchSize:             researchspec.DefaultCollectionBatchSize,
-		CollectionBatchSizeSet:          snapshot.CollectionBatchSizeSet,
-		MaxCollectionRounds:             restoreMaxCollectionRounds(snapshot.MaxCollectionRounds),
-		MaxCollectionRoundsSet:          snapshot.MaxCollectionRoundsSet,
+		Artifacts:              slices.Clone(snapshot.Artifacts),
+		TerminateToolID:        clonePointer(snapshot.TerminateToolID),
+		TerminateToolIDSet:     snapshot.TerminateToolIDSet,
+		CollectionBatchSize:    researchspec.DefaultCollectionBatchSize,
+		CollectionBatchSizeSet: snapshot.CollectionBatchSizeSet,
+		MaxCollectionRounds:    restoreMaxCollectionRounds(snapshot.MaxCollectionRounds),
+		MaxCollectionRoundsSet: snapshot.MaxCollectionRoundsSet,
+		ContextGovernor: researchspec.ContextGovernorConfig{
+			ContextWindow:         snapshot.ContextWindow,
+			AutoCompactTokenLimit: snapshot.AutoCompactTokenLimit,
+			ReadOnlyCallCap:       snapshot.ReadOnlyCallCap,
+		},
+		Tolerations:                     slices.Clone(snapshot.Tolerations),
 		CollectionToolIDs:               slices.Clone(snapshot.CollectionToolIDs),
 		CollectionMCPToolIDs:            slices.Clone(snapshot.CollectionMCPToolIDs),
 		CollectionMCPResourceIDs:        slices.Clone(snapshot.CollectionMCPResourceIDs),
@@ -559,6 +608,15 @@ func decodeResearchConfig(snapshot researchSnapshot) (researchspec.Config, error
 			Skills:             slices.Clone(snapshot.QC.Skills), DisabledSkills: slices.Clone(snapshot.QC.DisabledSkills),
 			Permission: clonePointer(snapshot.QC.Permission), MaxRounds: snapshot.QC.MaxRounds,
 			HarnessRef: snapshot.QC.HarnessRef, ModelProviderRef: snapshot.QC.ModelProviderRef,
+		}
+		if snapshot.QC.ReviseTriage != nil {
+			configValue.QC.ReviseTriage = &researchspec.ReviseTriageConfig{
+				Model:            clonePointer(snapshot.QC.ReviseTriage.Model),
+				ReasoningEffort:  clonePointer(snapshot.QC.ReviseTriage.ReasoningEffort),
+				Timeout:          time.Duration(snapshot.QC.ReviseTriage.TimeoutNanoseconds),
+				MaxOutputTokens:  snapshot.QC.ReviseTriage.MaxOutputTokens,
+				ModelProviderRef: snapshot.QC.ReviseTriage.ModelProviderRef,
+			}
 		}
 	}
 	if snapshot.CollectionQC != nil {
@@ -844,6 +902,7 @@ func (p ResearchPlan) Resolve(config researchspec.Config) (ResearchPlan, error) 
 	result.Provider = resolved.Provider
 	result.CollectionProvider = resolved.CollectionProvider
 	result.QCProvider = resolved.QCProvider
+	result.ReviseTriageProvider = resolved.ReviseTriageProvider
 	result.CollectionQCProvider = resolved.CollectionQCProvider
 	result.Sandbox = resolved.Sandbox
 	result.Harness = resolved.Harness
@@ -1339,6 +1398,73 @@ func resolvePhaseProviderBinding(
 	}
 }
 
+func resolveReviseTriageProjection(
+	projection *researchspec.ReviseTriageProviderProjection,
+	catalog config.RootDefaultsCatalog,
+	providers, rootProviders map[string]*provider.Config,
+	moduleScope string,
+) (*provider.Config, error) {
+	if projection == nil || !projection.Enabled {
+		return nil, nil
+	}
+	ref, known, err := projection.EffectiveKnownRef()
+	if err != nil {
+		return nil, fmt.Errorf("revise_triage model_provider: %w", err)
+	}
+	if !known {
+		return nil, nil
+	}
+	switch ref.State {
+	case config.RefExplicitNull:
+		return nil, fmt.Errorf("revise_triage model_provider cannot be explicitly null")
+	case config.RefAddress:
+		if strings.TrimSpace(ref.Address) == "" {
+			return nil, fmt.Errorf("revise_triage model_provider reference address must not be empty")
+		}
+		binding, ok := lookupProviderByScope(providers, rootProviders, ref.Address, ref.Scope, moduleScope)
+		if !ok || binding.config == nil {
+			return nil, fmt.Errorf("revise_triage model_provider: provider %q was not planned", ref.Address)
+		}
+		return binding.config, nil
+	case config.RefUnset:
+		candidates := uniqueProviderCandidates(catalog.ProviderAddrs)
+		switch len(candidates) {
+		case 0:
+			return nil, fmt.Errorf("revise_triage model_provider: no default model_provider available")
+		case 1:
+			binding, ok := lookupProviderByScope(providers, rootProviders, candidates[0], config.RootModuleScope, moduleScope)
+			if !ok || binding.config == nil {
+				return nil, fmt.Errorf("revise_triage model_provider: provider %q was not planned", candidates[0])
+			}
+			return binding.config, nil
+		default:
+			return nil, fmt.Errorf(
+				"revise_triage model_provider must be explicitly specified when multiple model_provider blocks are declared: %s",
+				strings.Join(candidates, ", "),
+			)
+		}
+	default:
+		return nil, fmt.Errorf("revise_triage model_provider reference has unsupported state %q", ref.State)
+	}
+}
+
+func uniqueProviderCandidates(candidates []string) []string {
+	seen := make(map[string]struct{}, len(candidates))
+	result := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		if _, exists := seen[candidate]; exists {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		result = append(result, candidate)
+	}
+	slices.Sort(result)
+	return result
+}
+
 func phaseHarnessSpec(binding harnessBinding) *harness.Spec {
 	if binding.address == "" || binding.spec.Address == "" {
 		return nil
@@ -1451,6 +1577,7 @@ func resolveResearchExecution(
 
 	var qcProvider providerBinding
 	var qcPhase *PhaseExecutionSpec
+	var qcResolved config.ResolvedPhaseRefs
 	if configValue.QC != nil {
 		qcOverride := config.PhaseOverrideRefs{
 			Harness:       effectiveExecutionRef(configValue.QC.Harness, configValue.QC.HarnessRef),
@@ -1459,7 +1586,7 @@ func resolveResearchExecution(
 		if configValue.QC.Model != nil {
 			qcOverride.Model = *configValue.QC.Model
 		}
-		qcResolved := config.ResolvePhaseOverride(parentPhase, qcOverride)
+		qcResolved = config.ResolvePhaseOverride(parentPhase, qcOverride)
 		qcHarness, harnessErr := resolvePhaseHarness(
 			"qc", qcOverride.Harness, parentHarness, harnesses, rootHarnesses, moduleScope,
 		)
@@ -1476,6 +1603,28 @@ func resolveResearchExecution(
 		qcPhase = phaseExecutionSpec(qcHarness, qcResolved)
 	}
 
+	var reviseTriageProvider providerBinding
+	if configValue.QC != nil && configValue.QC.ReviseTriage != nil {
+		reviseTriage := configValue.QC.ReviseTriage
+		reviseTriageOverride := config.PhaseOverrideRefs{
+			ModelProvider: effectiveExecutionRef(reviseTriage.ModelProvider, reviseTriage.ModelProviderRef),
+		}
+		if reviseTriage.Model != nil {
+			reviseTriageOverride.Model = *reviseTriage.Model
+		}
+		reviseTriageResolved := config.ResolvePhaseOverride(qcResolved, reviseTriageOverride)
+		reviseTriageProvider, err = resolvePhaseProviderBinding(
+			"revise_triage", reviseTriageOverride.ModelProvider, reviseTriageResolved.ModelProviderAddr,
+			qcProvider, providers, rootProviders, moduleScope,
+		)
+		if err != nil {
+			return ResearchPlan{}, err
+		}
+		if reviseTriageProvider.config == nil {
+			return ResearchPlan{}, fmt.Errorf("revise_triage model_provider: no default model_provider available")
+		}
+	}
+
 	sandboxResult := sandboxSpec.Clone()
 	harnessResult := harnessSpec.Clone()
 	return ResearchPlan{
@@ -1484,6 +1633,7 @@ func resolveResearchExecution(
 		Provider:             parentProvider.config,
 		CollectionProvider:   collectionProvider.config,
 		QCProvider:           qcProvider.config,
+		ReviseTriageProvider: reviseTriageProvider.config,
 		CollectionQCProvider: collectionQCProvider.config,
 		Sandbox:              &sandboxResult,
 		Harness:              &harnessResult,
@@ -1577,16 +1727,34 @@ func FinalizeResearchSnapshot(value cty.Value, root RootExecutionSnapshot) (cty.
 	snapshot.Harnesses = mergeHarnessSpecs(rootHarnesses, snapshot.Harnesses)
 	sensitive = sensitive || providerSensitive || rootProviderSensitive ||
 		harnessTableSensitive(root.SensitiveHarnesses)
+	providerConfigs := make(map[string]*provider.Config, len(rootProviders)+len(localProviderConfigs))
+	maps.Copy(providerConfigs, rootProviders)
+	maps.Copy(providerConfigs, localProviderConfigs)
 	if snapshot.Expression != "" {
+		if snapshot.ReviseTriageProjection != nil && snapshot.ReviseTriageProjection.Enabled {
+			resolvedProvider, resolveErr := resolveReviseTriageProjection(
+				snapshot.ReviseTriageProjection, catalog, providerConfigs, rootProviders, snapshot.ModuleScope,
+			)
+			if resolveErr != nil {
+				return cty.NilVal, resolveErr
+			}
+			if resolvedProvider != nil {
+				reviseSnapshot, blockSensitive, snapshotErr := providerSnapshotForResolved(
+					resolvedProvider, localProviderConfigs, rootProviders,
+				)
+				if snapshotErr != nil {
+					return cty.NilVal, snapshotErr
+				}
+				snapshot.ReviseTriageProvider = reviseSnapshot
+				sensitive = sensitive || blockSensitive
+			}
+		}
 		return encodeResearchSnapshot(snapshot, model, sensitive)
 	}
 	configValue, err := decodeResearchConfig(snapshot)
 	if err != nil {
 		return cty.NilVal, err
 	}
-	providerConfigs := make(map[string]*provider.Config, len(rootProviders)+len(localProviderConfigs))
-	maps.Copy(providerConfigs, rootProviders)
-	maps.Copy(providerConfigs, localProviderConfigs)
 	plan, err := resolveResearchExecution(
 		catalog,
 		snapshot.ModuleScope,
@@ -1607,6 +1775,7 @@ func FinalizeResearchSnapshot(value cty.Value, root RootExecutionSnapshot) (cty.
 		{plan.Provider, &snapshot.Provider},
 		{plan.CollectionProvider, &snapshot.CollectionProvider},
 		{plan.QCProvider, &snapshot.QCProvider},
+		{plan.ReviseTriageProvider, &snapshot.ReviseTriageProvider},
 		{plan.CollectionQCProvider, &snapshot.CollectionQCProvider},
 	} {
 		providerSnapshot, blockSensitive, snapshotErr := providerSnapshotForResolved(
