@@ -2,8 +2,10 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -226,4 +228,86 @@ func removeStaleLockFile(path string) error {
 		return fmt.Errorf("remove stale plugin lockfile %q: %w", path, err)
 	}
 	return nil
+}
+
+// VerifyHarnessLocks fails closed unless every remote harness is satisfied by
+// the lockfile in stateDir under opts.
+func VerifyHarnessLocks(stateDir string, specs []Spec, opts nibharness.LockOptions) error {
+	_, err := ReadVerifiedHarnessLock(stateDir, specs, opts)
+	return err
+}
+
+// ReadVerifiedHarnessLock reads the plugin lockfile exactly once and returns
+// the raw bytes that satisfied every remote harness in specs. A lockfile is
+// required only when at least one non-local remote harness is configured.
+func ReadVerifiedHarnessLock(stateDir string, specs []Spec, opts nibharness.LockOptions) ([]byte, error) {
+	remote := make([]harnessspec.HarnessConfig, 0, len(specs))
+	for _, spec := range specs {
+		if spec.LocalDiscovery {
+			continue
+		}
+		cfg, err := ToNibHarnessConfig(spec)
+		if err != nil {
+			return nil, fmt.Errorf("verify harness locks: harness %q: %w", spec.Name, err)
+		}
+		if cfg.Source == "" {
+			return nil, fmt.Errorf("verify harness locks: harness %q must declare remote source and version", spec.Name)
+		}
+		remote = append(remote, cfg)
+	}
+	if len(remote) == 0 {
+		return nil, nil
+	}
+	lockPath := filepath.Join(stateDir, nibharness.LockFileName)
+	encoded, err := readPluginLockFileBytes(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("verify harness locks: read plugin lockfile %q: %w", lockPath, err)
+	}
+	var lockFile nibharness.PluginLockFile
+	if err = json.Unmarshal(encoded, &lockFile); err != nil {
+		return nil, fmt.Errorf("verify harness locks: decode plugin lockfile %q: %w", lockPath, err)
+	}
+	if err = nibharness.ValidateLockFileWithOptions(lockFile, opts); err != nil {
+		return nil, fmt.Errorf("verify harness locks: invalid plugin lockfile %q: %w", lockPath, err)
+	}
+	if lockFile.Plugins == nil {
+		lockFile.Plugins = []nibharness.PluginLockEntry{}
+	}
+	for _, cfg := range remote {
+		if err = nibharness.CanSatisfyHarnessLockWithOptions(cfg, lockFile, opts); err != nil {
+			return nil, fmt.Errorf("verify harness locks: %w", err)
+		}
+	}
+	return encoded, nil
+}
+
+func readPluginLockFileBytes(stateDir string) ([]byte, error) {
+	root, err := os.OpenRoot(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(nibharness.LockFileName)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s must not be a symlink", nibharness.LockFileName)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular file", nibharness.LockFileName)
+	}
+	file, err := root.Open(nibharness.LockFileName)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	handleInfo, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !handleInfo.Mode().IsRegular() || !os.SameFile(info, handleInfo) {
+		return nil, fmt.Errorf("%s changed while opening", nibharness.LockFileName)
+	}
+	return io.ReadAll(file)
 }

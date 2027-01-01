@@ -614,3 +614,223 @@ UgeSKK2f9iJ3SOGA1ZbDuRttCGt/Dn3UbaQZ8fi5IZIECx61TLXJ7yA5ymHR+5Ot
 =4Yr2
 -----END PGP SIGNATURE-----
 `
+
+func TestVerifyHarnessLocksAcceptsSatisfiedLock(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	writeLockTestLockFile(t, stateDir, lockTestEntry("demo", "1.0.0", "attestation"))
+	specs := []harness.Spec{{
+		Address:   "harness.demo",
+		Name:      "demo",
+		Source:    "github.com/acme/harness-demo",
+		Version:   "1.0.0",
+		Signature: "attestation",
+	}}
+
+	require.NoError(t, harness.VerifyHarnessLocks(stateDir, specs, nibharness.LockOptions{}))
+	require.NoError(t, harness.VerifyHarnessLocks(t.TempDir(), nil, nibharness.LockOptions{}))
+	require.NoError(t, harness.VerifyHarnessLocks(t.TempDir(), []harness.Spec{{
+		Name:           "copilot",
+		LocalDiscovery: true,
+	}}, nibharness.LockOptions{}))
+
+	raw, err := harness.ReadVerifiedHarnessLock(stateDir, specs, nibharness.LockOptions{})
+	require.NoError(t, err)
+	expected, err := os.ReadFile(filepath.Join(stateDir, nibharness.LockFileName))
+	require.NoError(t, err)
+	assert.Equal(t, expected, raw)
+
+	raw, err = harness.ReadVerifiedHarnessLock(t.TempDir(), nil, nibharness.LockOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, raw)
+}
+
+func TestVerifyHarnessLocksRejectsMalformedRemoteSpecs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		spec      harness.Spec
+		wantError string
+	}{
+		{
+			name: "missing source",
+			spec: harness.Spec{
+				Name:    "demo",
+				Version: "1.0.0",
+			},
+			wantError: "source and version",
+		},
+		{
+			name:      "remote spec without source and version",
+			spec:      harness.Spec{Name: "demo"},
+			wantError: "remote source and version",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			stateDir := t.TempDir()
+			writeLockTestLockFile(t, stateDir, lockTestEntry("demo", "1.0.0", "attestation"))
+
+			err := harness.VerifyHarnessLocks(
+				stateDir,
+				[]harness.Spec{tt.spec},
+				nibharness.LockOptions{},
+			)
+
+			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
+func TestVerifyHarnessLocksFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	spec := harness.Spec{
+		Address:   "harness.demo",
+		Name:      "demo",
+		Source:    "github.com/acme/harness-demo",
+		Version:   "1.0.0",
+		Signature: "attestation",
+	}
+	drifted := spec
+	drifted.Version = "2.0.0"
+	pgpSpec := spec
+	pgpSpec.Signature = "pgp"
+	pgpSpec.SigningKey = pgpFixturePublicKey
+
+	tests := []struct {
+		name      string
+		setup     func(t *testing.T) string
+		spec      harness.Spec
+		wantError string
+	}{
+		{
+			name: "missing lock",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				return t.TempDir()
+			},
+			spec:      spec,
+			wantError: "plugin lockfile",
+		},
+		{
+			name: "version drift",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				stateDir := t.TempDir()
+				writeLockTestLockFile(t, stateDir, lockTestEntry("demo", "1.0.0", "attestation"))
+				return stateDir
+			},
+			spec:      drifted,
+			wantError: "lockfile mismatch",
+		},
+		{
+			name: "tampered digest",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				stateDir := t.TempDir()
+				entry := lockTestEntry("demo", "1.0.0", "attestation")
+				asset := entry.Assets["linux_amd64"]
+				asset.SHA256 = strings.Repeat("z", 64)
+				entry.Assets["linux_amd64"] = asset
+				writeLockTestRawLockFile(t, stateDir, nibharness.PluginLockFile{
+					FormatVersion: nibharness.LockFormatVersion,
+					Plugins:       []nibharness.PluginLockEntry{entry},
+				})
+				return stateDir
+			},
+			spec:      spec,
+			wantError: "plugin lockfile",
+		},
+		{
+			name: "signature downgrade to none",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				stateDir := t.TempDir()
+				writeLockTestLockFile(t, stateDir, lockTestEntry("demo", "1.0.0", "none"))
+				return stateDir
+			},
+			spec:      spec,
+			wantError: "signature policy",
+		},
+		{
+			name: "pgp policy with attestation lock",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				stateDir := t.TempDir()
+				writeLockTestLockFile(t, stateDir, lockTestEntry("demo", "1.0.0", "attestation"))
+				return stateDir
+			},
+			spec:      pgpSpec,
+			wantError: "signature policy",
+		},
+		{
+			name: "missing plugin entry",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				stateDir := t.TempDir()
+				writeLockTestLockFile(t, stateDir, lockTestEntry("other", "1.0.0", "attestation"))
+				return stateDir
+			},
+			spec:      spec,
+			wantError: "is not locked",
+		},
+		{
+			name: "corrupt lock file",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				stateDir := t.TempDir()
+				writeLockTestFile(t, stateDir, nibharness.LockFileName, "{not json")
+				return stateDir
+			},
+			spec:      spec,
+			wantError: "plugin lockfile",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := harness.VerifyHarnessLocks(tt.setup(t), []harness.Spec{tt.spec}, nibharness.LockOptions{})
+
+			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
+func lockTestEntry(name, version, signature string) nibharness.PluginLockEntry {
+	return nibharness.PluginLockEntry{
+		Name:              name,
+		Source:            "github.com/acme/harness-" + name,
+		Version:           version,
+		VerifiedSignature: signature,
+		Assets: map[string]nibharness.PluginAsset{
+			"linux_amd64": {
+				Filename: fmt.Sprintf("nib-harness-%s_linux_amd64.zip", name),
+				SHA256:   strings.Repeat("a", 64),
+			},
+		},
+	}
+}
+
+func writeLockTestLockFile(t *testing.T, stateDir string, entries ...nibharness.PluginLockEntry) {
+	t.Helper()
+	lockFile := nibharness.PluginLockFile{
+		FormatVersion: nibharness.LockFormatVersion,
+		Plugins:       entries,
+	}
+	require.NoError(t, nibharness.WriteLockFile(filepath.Join(stateDir, nibharness.LockFileName), lockFile))
+}
+
+func writeLockTestRawLockFile(t *testing.T, stateDir string, lockFile nibharness.PluginLockFile) {
+	t.Helper()
+	encoded, err := json.Marshal(lockFile)
+	require.NoError(t, err)
+	writeLockTestFile(t, stateDir, nibharness.LockFileName, string(encoded))
+}
