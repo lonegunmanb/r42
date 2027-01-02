@@ -103,11 +103,12 @@ func launchPreparedPlugin(ctx context.Context, prepared harnessinstaller.Prepare
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	workspaceDir := strings.TrimSpace(req.WorkspaceDir)
 	cfg := runtime.NewClientConfig(runtime.OpenerOptions{})
 	if strings.EqualFold(strings.TrimSpace(req.Sandbox.Runtime), "host") {
 		hostCmd := exec.CommandContext(ctx, prepared.HostPath) //nolint:gosec // G204: prepared.HostPath is the installer-verified harness plugin
-		if dir := strings.TrimSpace(req.WorkspaceDir); dir != "" {
-			hostCmd.Dir = dir
+		if workspaceDir != "" {
+			hostCmd.Dir = workspaceDir
 		}
 		hostCmd.Env = runtime.SanitizeHostBaseEnv(os.Environ())
 		cfg.RunnerFunc = func(logger hclog.Logger, cmd *exec.Cmd, _ string) (pluginrunner.Runner, error) {
@@ -188,7 +189,11 @@ func launchClientConfig(ctx context.Context, cfg *plugin.ClientConfig) (runtime.
 			return
 		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = current.ForceStop(stopCtx)
+		if stopper, ok := current.(interface{ ForceStop(context.Context) error }); ok {
+			_ = stopper.ForceStop(stopCtx)
+		} else {
+			_ = current.Kill(stopCtx)
+		}
 		cancel()
 	}
 	select {

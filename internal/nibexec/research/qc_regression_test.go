@@ -88,6 +88,13 @@ func TestResearchExecutor_ClosedWorldNativeHarnessAliases(t *testing.T) {
 						})
 						require.NoError(t, err)
 						assert.True(t, allowed.Allow, "ordinary local Read must still delegate")
+						if call.Config.PostToolUseHook != nil {
+							require.NoError(t, call.Config.PostToolUseHook(context.Background(), runtime.PostToolUseInput{
+								ToolCallID: "call-read",
+								ToolName:   "Read",
+								Succeeded:  true,
+							}))
+						}
 					}
 					summary := "done"
 					if call.Phase == research.PhaseCollectionQC {

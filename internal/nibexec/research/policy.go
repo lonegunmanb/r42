@@ -107,13 +107,10 @@ func compactToolName(name string) string {
 }
 
 var toolFamilyAliases = map[string][]string{
-	"web_fetch": {
-		"webfetch", "webfetchcontent", "fetchurl", "fetch", "readurlcontent",
-		"readurl", "openurl", "httpget", "browseurl",
-	},
-	"web_search": {
-		"websearch", "searchweb", "websearchcontent", "internetsearch",
-		"searchinternet",
+	"web": {
+		"web_fetch", "web_search", "webfetch", "webfetchcontent", "fetchurl", "fetch",
+		"readurlcontent", "readurl", "openurl", "httpget", "browseurl",
+		"websearch", "searchweb", "websearchcontent", "internetsearch", "searchinternet",
 	},
 	"shell": {
 		"bash", "shell", "sh", "zsh", "powershell", "pwsh", "cmd",
@@ -154,6 +151,9 @@ func blockedToolFamilies(blocked []string) map[string]struct{} {
 	families := make(map[string]struct{}, len(blocked))
 	for _, name := range blocked {
 		for _, family := range toolFamilies(name) {
+			if family == "web_fetch" || family == "web_search" {
+				family = "web"
+			}
 			families[family] = struct{}{}
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -714,6 +715,7 @@ func TestResearchExecutor_Adversarial_PauseAtBoundary(t *testing.T) {
 
 	pauseCh := make(chan struct{})
 	var closeOnce sync.Once
+	var researchOpened atomic.Bool
 	opener := &fakeSessionOpener{
 		behavior: func(_ context.Context, call fakeTurnCall) (runtime.TurnSummary, error) {
 			if call.Phase == research.PhaseCollectionQC {
@@ -726,17 +728,8 @@ func TestResearchExecutor_Adversarial_PauseAtBoundary(t *testing.T) {
 				return runtime.TurnSummary{FinalContent: "done"}, nil
 			}
 			if call.Phase == research.PhaseResearch {
-				output, err := invokeTool(call.Config, "pause", map[string]any{
-					"completed":  []string{"collection complete"},
-					"next_steps": []string{"resume research"},
-				})
-				if err != nil {
-					return runtime.TurnSummary{}, err
-				}
-				if output.ResultType == runtime.HostToolResultFailure {
-					return runtime.TurnSummary{}, fmt.Errorf("pause rejected: %s", output.TextResultForLLM)
-				}
-				return runtime.TurnSummary{FinalContent: "paused"}, nil
+				researchOpened.Store(true)
+				return runtime.TurnSummary{}, fmt.Errorf("research phase must not open after pause at boundary")
 			}
 			summary := "done"
 			if call.Phase == research.PhaseFinalQC {
@@ -766,7 +759,8 @@ func TestResearchExecutor_Adversarial_PauseAtBoundary(t *testing.T) {
 	for _, record := range opener.snapshot() {
 		phases = append(phases, record.Request.Phase)
 	}
-	assert.Equal(t, []string{research.PhaseCollection, research.PhaseCollectionQC, research.PhaseResearch}, phases)
+	assert.False(t, researchOpened.Load(), "pause accepted during Collection QC cleanup must prevent opening Research")
+	assert.Equal(t, []string{research.PhaseCollection, research.PhaseCollectionQC}, phases)
 }
 
 func TestResearchExecutor_Adversarial_FinalQCReviseBudget(t *testing.T) {

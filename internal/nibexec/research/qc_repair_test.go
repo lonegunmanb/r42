@@ -2,7 +2,6 @@ package research_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/lonegunmanb/r42/internal/nibexec/research"
