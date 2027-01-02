@@ -592,7 +592,7 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 
 	t.Run("Probe2_ThreeRoutesAllEncodings", func(t *testing.T) {
 		t.Parallel()
-		const secret = "sk-probe2-secret-019a"
+		const secret = "sk-probe2-\"<>\\-secret-019a"
 		redactor := redact.NewStrict([]string{secret})
 		variants := []string{
 			secret,
@@ -601,7 +601,7 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 		}
 		encoded, err := json.Marshal(secret)
 		require.NoError(t, err)
-		variants = append(variants, strings.Trim(string(encoded), `"`))
+		variants = append(variants, string(encoded[1:len(encoded)-1]))
 		joined := strings.Join(variants, " | ")
 		handler := RedactingToolHandler(func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 			return runtime.ToolOutput{TextResultForLLM: joined, HandlerError: joined}, errors.New(joined)
