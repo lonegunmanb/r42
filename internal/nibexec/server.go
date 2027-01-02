@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lonegunmanb/r42/internal/nibexec/taskapi"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"google.golang.org/grpc"
@@ -17,17 +18,10 @@ import (
 const defaultHeartbeatInterval = 2 * time.Second
 
 // ExecutionRequest carries the decoded task assignment handed to a TaskHandler.
-type ExecutionRequest struct {
-	Task            *nibexecutorv1.AssignedTask
-	Spec            model.TaskSpec
-	RuntimeEndpoint string
-	Pause           <-chan struct{}
-}
+type ExecutionRequest = taskapi.ExecutionRequest
 
 // TaskHandler executes one assigned task and emits stream events through emit.
-type TaskHandler interface {
-	Execute(ctx context.Context, req *ExecutionRequest, emit *EventEmitter) error
-}
+type TaskHandler = taskapi.TaskHandler
 
 // InteractHandler serves side-channel interactions for active executions.
 type InteractHandler interface {
@@ -36,62 +30,7 @@ type InteractHandler interface {
 
 // EventEmitter serializes writes to the Execute event stream across the
 // heartbeat goroutine and TaskHandler callbacks.
-type EventEmitter struct {
-	stream        grpc.ServerStreamingServer[nibexecutorv1.ExecuteEvent]
-	stopHeartbeat func()
-
-	mu           sync.Mutex
-	terminalSent bool
-}
-
-func newEventEmitter(stream grpc.ServerStreamingServer[nibexecutorv1.ExecuteEvent], stopHeartbeat func()) *EventEmitter {
-	return &EventEmitter{stream: stream, stopHeartbeat: stopHeartbeat}
-}
-
-// Send writes one event to the Execute stream, stopping the heartbeat before a terminal Outcome.
-func (e *EventEmitter) Send(event *nibexecutorv1.ExecuteEvent) error {
-	if event == nil {
-		return nil
-	}
-	isOutcome := event.GetOutcome() != nil
-	if isOutcome && e.stopHeartbeat != nil {
-		e.stopHeartbeat()
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.terminalSent {
-		return nil
-	}
-	if isOutcome {
-		e.terminalSent = true
-	}
-	return e.stream.Send(event)
-}
-
-// Heartbeat emits one heartbeat event.
-func (e *EventEmitter) Heartbeat(taskID string, generation, attempt uint64, message string) error {
-	return e.Send(&nibexecutorv1.ExecuteEvent{Kind: &nibexecutorv1.ExecuteEvent_Heartbeat{Heartbeat: &nibexecutorv1.Heartbeat{
-		TaskId: taskID, Generation: generation, Attempt: attempt, Message: message,
-	}}})
-}
-
-// Progress emits one progress event.
-func (e *EventEmitter) Progress(taskID string, checkpointSeq uint64, message string) error {
-	return e.Send(&nibexecutorv1.ExecuteEvent{Kind: &nibexecutorv1.ExecuteEvent_Progress{Progress: &nibexecutorv1.Progress{
-		TaskId: taskID, CheckpointSeq: checkpointSeq, Message: message,
-	}}})
-}
-
-// Outcome emits the terminal outcome event.
-func (e *EventEmitter) Outcome(outcome *nibexecutorv1.Outcome) error {
-	return e.Send(&nibexecutorv1.ExecuteEvent{Kind: &nibexecutorv1.ExecuteEvent_Outcome{Outcome: outcome}})
-}
-
-func (e *EventEmitter) hasOutcome() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.terminalSent
-}
+type EventEmitter = taskapi.EventEmitter
 
 type activeExecution struct {
 	taskID    string
@@ -201,7 +140,7 @@ func (s *Server) Execute(req *nibexecutorv1.ExecuteRequest, stream grpc.ServerSt
 			<-heartbeatDone
 		})
 	}
-	emitter := newEventEmitter(stream, stopHeartbeat)
+	emitter := taskapi.NewEventEmitter(stream, stopHeartbeat)
 	defer func() {
 		s.removeActive(taskID, execution)
 		cancel()
@@ -233,7 +172,7 @@ func (s *Server) Execute(req *nibexecutorv1.ExecuteRequest, stream grpc.ServerSt
 	if handlerErr != nil {
 		return executeError(handlerErr)
 	}
-	if emitter.hasOutcome() {
+	if emitter.HasOutcome() {
 		return nil
 	}
 	if err := execCtx.Err(); err != nil {
