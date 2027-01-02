@@ -66,3 +66,15 @@ func TestContextGovernor_AppliesSessionLimits(t *testing.T) {
 	assert.Equal(t, int64(128000), inner.openedCfg.ContextWindowTokens)
 	assert.Equal(t, int64(102400), inner.openedCfg.AutoCompactTokenLimit)
 }
+
+func TestBlockedToolsForPhaseAndReadOnly(t *testing.T) {
+	t.Parallel()
+
+	assert.Contains(t, research.BlockedToolsForPhase(research.PhaseCollection), "web_fetch")
+	assert.NotContains(t, research.BlockedToolsForPhase(research.PhaseCollection), "curl")
+	assert.Contains(t, research.BlockedToolsForPhase(research.PhaseResearch), "bash")
+	assert.True(t, research.IsReadOnlyPhase(research.PhaseCollectionQC))
+	assert.True(t, research.IsReadOnlyPhase(research.PhaseFinalQC))
+	assert.False(t, research.IsReadOnlyPhase(research.PhaseCollection))
+	assert.False(t, research.IsReadOnlyPhase(research.PhaseResearch))
+}
