@@ -348,6 +348,9 @@ func (e *ResearchExecutor) Execute(ctx context.Context, req *taskapi.ExecutionRe
 			}
 			return emitTerminalOutcome(emit, now, model.TaskStatusFailed, reason)
 		case "paused":
+			// Raw PAUSED is observable from Execute clients. nib v0.3.0's worker-side
+			// process host confirms cooperative pause through the checkpoint handoff
+			// path (BlobStore/SaveCheckpoint), which is deferred to Slice 022.
 			return emitTerminalOutcome(emit, now, model.TaskStatusPaused, "PAUSED")
 		default:
 			return fmt.Errorf("research: unexpected phase gate state %q", ctrl.Phase)
@@ -818,6 +821,10 @@ func qcProviderOverrideRef(plan modulespec.ResearchPlan) config.OptionalRef {
 	return effectiveProviderRef(plan.Config.QC.ModelProvider, plan.Config.QC.ModelProviderRef)
 }
 
+// phaseRuntimeProvider materializes the selected provider for the v2 OpenSession RPC.
+// AutoMTLS encrypts the transport, but the plugin process still receives these materialized
+// credentials; SessionConfig.LLMProxy is intentionally not wired in Slice 018, so proxy-virtual
+// credentials belong to later proxy integration.
 func phaseRuntimeProvider(cfg *provider.Config, model string) (*runtime.ProviderConfig, error) {
 	if cfg == nil {
 		return nil, nil

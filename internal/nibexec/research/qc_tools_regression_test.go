@@ -183,7 +183,7 @@ func (r *metadataToolRegistry) ToolsForPhase(context.Context, string, modulespec
 	return r.specs, r.handlers, nil
 }
 
-func (r *metadataToolRegistry) ToolMetadata(_ string, toolName string) research.PhaseToolMetadata {
+func (r *metadataToolRegistry) ToolMetadata(_, toolName string) research.PhaseToolMetadata {
 	return r.metadata[toolName]
 }
 

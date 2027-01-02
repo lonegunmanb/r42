@@ -101,6 +101,8 @@ func (r *blockingPluginRunner) killCount() int {
 }
 
 func TestContainerSessionMountLayoutPreservesBridgeAndHostBind(t *testing.T) {
+	t.Parallel()
+
 	hostWorkspace := t.TempDir()
 	prepared := harnessinstaller.PreparedPlugin{
 		Name:          "blocking",
@@ -120,6 +122,7 @@ func TestContainerSessionMountLayoutPreservesBridgeAndHostBind(t *testing.T) {
 	assert.Equal(t, "bridge", layout.Sandbox.Network)
 }
 
+//nolint:paralleltest // Mutates package-level launcher seams; subtests run sequentially.
 func TestContainerSessionOpener_StartupCancellation(t *testing.T) {
 	origHostRunner := newHostSubprocessRunner
 	origContainerRunner := newContainerRunnerFunc
@@ -128,6 +131,7 @@ func TestContainerSessionOpener_StartupCancellation(t *testing.T) {
 		newContainerRunnerFunc = origContainerRunner
 	})
 
+	//nolint:paralleltest // Subtests mutate shared package-level launcher seams.
 	for _, runtimeName := range []string{"host", "container"} {
 		t.Run(runtimeName, func(t *testing.T) {
 			workspace := t.TempDir()

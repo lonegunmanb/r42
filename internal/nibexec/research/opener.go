@@ -64,10 +64,12 @@ func NewContainerSessionOpener() *ContainerSessionOpener {
 	return &ContainerSessionOpener{Installer: harnessinstaller.NewInstaller()}
 }
 
-var newContainerRunnerFunc = runtime.NewContainerRunnerFunc
-var newHostSubprocessRunner = func(logger hclog.Logger, cmd *exec.Cmd) (pluginrunner.Runner, error) {
-	return runtime.NewHostSubprocessRunner(logger, cmd)
-}
+var (
+	newContainerRunnerFunc  = runtime.NewContainerRunnerFunc
+	newHostSubprocessRunner = func(logger hclog.Logger, cmd *exec.Cmd) (pluginrunner.Runner, error) {
+		return runtime.NewHostSubprocessRunner(logger, cmd)
+	}
+)
 
 // OpenPhase prepares the phase harness plugin and opens a runtime opener.
 func (o *ContainerSessionOpener) OpenPhase(ctx context.Context, req PhaseOpenRequest) (runtime.Opener, func() error, error) {

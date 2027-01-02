@@ -514,6 +514,8 @@ func TestResearchExecutor_HarnessOptionsPerPhase(t *testing.T) {
 }
 
 func TestResearchExecutor_Adversarial(t *testing.T) {
+	t.Parallel()
+
 	probes := []struct {
 		name string
 		run  func(*testing.T)
@@ -525,6 +527,7 @@ func TestResearchExecutor_Adversarial(t *testing.T) {
 		{name: "probe5_cancellation_cleans_up", run: TestResearchExecutor_Adversarial_CancellationCleansUp},
 	}
 	require.Len(t, probes, 5)
+	//nolint:paralleltest // Probe functions call t.Parallel on the subtest themselves.
 	for _, probe := range probes {
 		t.Run(probe.name, probe.run)
 	}
