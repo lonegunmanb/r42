@@ -9,6 +9,7 @@ require (
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/charmbracelet/x/term v0.2.2
+	github.com/dapr/go-sdk v1.16.0
 	github.com/github/copilot-sdk/go v1.0.35
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/go-getter/v2 v2.2.6
@@ -27,6 +28,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/tools v0.53.0
+	google.golang.org/grpc v1.85.0
 )
 
 require (
@@ -50,7 +52,6 @@ require (
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/dapr/dapr v1.19.0 // indirect
 	github.com/dapr/durabletask-go v0.15.1 // indirect
-	github.com/dapr/go-sdk v1.16.0 // indirect
 	github.com/dapr/kit v0.19.0 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/emirpasic/gods v1.18.1 // indirect
@@ -131,7 +132,6 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
-	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
