@@ -4,16 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	goruntime "runtime"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/go-plugin"
+	pluginrunner "github.com/hashicorp/go-plugin/runner"
 	"github.com/lonegunmanb/r42/internal/harness"
 	"github.com/lonegunmanb/r42/internal/provider"
 	"github.com/lonegunmanb/r42/internal/sandbox"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	sdk "github.com/lonegunmanb/sofa/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 // PhaseOpenRequest describes the phase-specific harness, provider, model, and
@@ -25,6 +35,7 @@ type PhaseOpenRequest struct {
 	Model        string
 	Sandbox      sandbox.Spec
 	WorkspaceDir string
+	PluginLock   nibharness.PluginLockFile
 }
 
 // SessionOpener opens a phase-scoped runtime opener and returns a cleanup
@@ -37,6 +48,9 @@ type SessionOpener interface {
 // AutoMTLS container sessions for each research phase.
 type ContainerSessionOpener struct {
 	Installer *harnessinstaller.Installer
+	// Launcher overrides plugin launch after installer.Prepare. Nil uses the
+	// production AutoMTLS launcher.
+	Launcher func(ctx context.Context, prepared harnessinstaller.PreparedPlugin, req PhaseOpenRequest) (runtime.Opener, func() error, error)
 }
 
 // NewContainerSessionOpener returns a production session opener backed by the
@@ -66,16 +80,46 @@ func (o *ContainerSessionOpener) OpenPhase(ctx context.Context, req PhaseOpenReq
 		installer = harnessinstaller.NewInstaller()
 	}
 	platform := harnessinstaller.Platform{OS: goruntime.GOOS, Arch: goruntime.GOARCH}
-	prepared, err := installer.Prepare(ctx, harnessCfg, platform, harnessinstaller.ResolveOptions{WorkingDir: workspaceDir})
+	prepared, err := installer.Prepare(ctx, harnessCfg, platform, harnessinstaller.ResolveOptions{
+		WorkingDir: workspaceDir,
+		LockFile:   req.PluginLock,
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("research: prepare harness plugin for phase %q: %w", req.Phase, err)
 	}
+	if o.Launcher != nil {
+		return o.Launcher(ctx, prepared, req)
+	}
+	return launchPreparedPlugin(ctx, prepared, req)
+}
+
+// launchPreparedPlugin starts a verified plugin with a caller-owned context so
+// cancellation during cold start kills the host subprocess or container and
+// releases its resources deterministically.
+func launchPreparedPlugin(ctx context.Context, prepared harnessinstaller.PreparedPlugin, req PhaseOpenRequest) (runtime.Opener, func() error, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	cfg := runtime.NewClientConfig(runtime.OpenerOptions{})
 	if strings.EqualFold(strings.TrimSpace(req.Sandbox.Runtime), "host") {
-		opener, openErr := runtime.NewLocalSubprocessOpener(prepared.HostPath)
-		if openErr != nil {
-			return nil, nil, fmt.Errorf("research: open host harness for phase %q: %w", req.Phase, openErr)
+		hostCmd := exec.CommandContext(ctx, prepared.HostPath) //nolint:gosec // G204: prepared.HostPath is the installer-verified harness plugin
+		if dir := strings.TrimSpace(req.WorkspaceDir); dir != "" {
+			hostCmd.Dir = dir
 		}
-		return opener, opener.Close, nil
+		hostCmd.Env = runtime.SanitizeHostBaseEnv(os.Environ())
+		cfg.RunnerFunc = func(logger hclog.Logger, cmd *exec.Cmd, _ string) (pluginrunner.Runner, error) {
+			if cmd != nil {
+				hostCmd.Env = append(hostCmd.Env, cmd.Env...)
+				if cmd.Stdin != nil {
+					hostCmd.Stdin = cmd.Stdin
+				}
+			}
+			return runtime.NewHostSubprocessRunner(logger, hostCmd)
+		}
+		return launchClientConfig(ctx, cfg)
 	}
 	layout := sandboxruntime.SessionMountLayout{
 		Sandbox:          toSandboxRuntimeConfig(req.Sandbox),
@@ -85,11 +129,97 @@ func (o *ContainerSessionOpener) OpenPhase(ctx context.Context, req PhaseOpenReq
 		HostWorkspaceDir: workspaceDir,
 		HarnessDir:       prepared.HostDir,
 	}
-	opener, err := runtime.NewContainerOpener(layout, runtime.OpenerOptions{})
-	if err != nil {
-		return nil, nil, fmt.Errorf("research: open container harness for phase %q: %w", req.Phase, err)
+	cfg.RunnerFunc = runtime.NewContainerRunnerFunc(layout, "")
+	return launchClientConfig(ctx, cfg)
+}
+
+type launchResult struct {
+	rpc harnessv2.AgentHarnessClient
+	err error
+}
+
+func launchClientConfig(ctx context.Context, cfg *plugin.ClientConfig) (runtime.Opener, func() error, error) {
+	if cfg == nil || cfg.RunnerFunc == nil {
+		return nil, nil, errors.New("research: plugin client config requires a runner")
 	}
-	return opener, opener.Close, nil
+	originalRunner := cfg.RunnerFunc
+	var (
+		runnerMu sync.Mutex
+		runner   pluginrunner.Runner
+	)
+	cfg.RunnerFunc = func(logger hclog.Logger, cmd *exec.Cmd, tmpDir string) (pluginrunner.Runner, error) {
+		started, err := originalRunner(logger, cmd, tmpDir)
+		if err == nil {
+			runnerMu.Lock()
+			runner = started
+			runnerMu.Unlock()
+		}
+		return started, err
+	}
+	client := plugin.NewClient(cfg)
+	resultCh := make(chan launchResult, 1)
+	go func() {
+		if _, err := client.Start(); err != nil {
+			resultCh <- launchResult{err: err}
+			return
+		}
+		proto, err := client.Client()
+		if err != nil {
+			resultCh <- launchResult{err: err}
+			return
+		}
+		raw, err := proto.Dispense(sdk.PluginName)
+		if err != nil {
+			resultCh <- launchResult{err: fmt.Errorf("dispense %q plugin: %w", sdk.PluginName, err)}
+			return
+		}
+		rpc, ok := raw.(harnessv2.AgentHarnessClient)
+		if !ok {
+			resultCh <- launchResult{err: fmt.Errorf("dispensed plugin %T does not implement v2 AgentHarnessClient", raw)}
+			return
+		}
+		resultCh <- launchResult{rpc: rpc}
+	}()
+	forceStop := func() {
+		runnerMu.Lock()
+		current := runner
+		runnerMu.Unlock()
+		if current == nil {
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = current.ForceStop(stopCtx)
+		cancel()
+	}
+	select {
+	case <-ctx.Done():
+		forceStop()
+		select {
+		case <-resultCh:
+			client.Kill()
+		case <-time.After(5 * time.Second):
+		}
+		return nil, nil, ctx.Err()
+	case res := <-resultCh:
+		if res.err != nil {
+			forceStop()
+			client.Kill()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+			return nil, nil, res.err
+		}
+		opener := runtime.NewGRPCClientOpener(res.rpc)
+		var cleanupOnce sync.Once
+		cleanup := func() error {
+			cleanupOnce.Do(func() {
+				forceStop()
+				client.Kill()
+			})
+			return nil
+		}
+		return opener, cleanup, nil
+	}
 }
 
 // toSandboxRuntimeConfig maps the r42 sandbox spec onto the sofa sandbox runtime

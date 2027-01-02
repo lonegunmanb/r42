@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/lonegunmanb/r42/internal/config"
 	"github.com/lonegunmanb/r42/internal/harness"
 	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/nibexec/taskapi"
@@ -17,11 +20,15 @@ import (
 	"github.com/lonegunmanb/r42/internal/provider"
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
 	"github.com/lonegunmanb/r42/internal/sandbox"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/lonegunmanb/sofa/nib/turnrt"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 const (
@@ -30,10 +37,121 @@ const (
 )
 
 // ResearchTaskPayload is the JSON payload carried by r42.research.v1 tasks.
+// The research plan is transported through the lossless cty snapshot codec so
+// typed fields such as provider headers and QC criteria survive the task JSON
+// boundary.
 type ResearchTaskPayload struct {
-	ResearchPlan    modulespec.ResearchPlan `json:"research_plan"`
-	WorkspaceDir    string                  `json:"workspace_dir"`
-	ResumeFromPhase string                  `json:"resume_from_phase,omitempty"`
+	ResearchPlan    modulespec.ResearchPlan     `json:"-"`
+	WorkspaceDir    string                      `json:"workspace_dir"`
+	ResumeFromPhase string                      `json:"resume_from_phase,omitempty"`
+	PluginLock      *nibharness.PluginLockFile  `json:"plugins_lock,omitempty"`
+}
+
+type encodedResearchPlan struct {
+	Type  json.RawMessage `json:"type"`
+	Value json.RawMessage `json:"value"`
+}
+
+func (p ResearchTaskPayload) MarshalJSON() ([]byte, error) {
+	var snapshot *encodedResearchPlan
+	if !isZeroResearchPlan(p.ResearchPlan) {
+		encoded, err := encodeResearchPlanSnapshot(p.ResearchPlan)
+		if err != nil {
+			return nil, err
+		}
+		snapshot = encoded
+	}
+	return json.Marshal(struct {
+		ResearchPlanSnapshot *encodedResearchPlan   `json:"research_plan_snapshot,omitempty"`
+		WorkspaceDir         string                 `json:"workspace_dir"`
+		ResumeFromPhase      string                 `json:"resume_from_phase,omitempty"`
+		PluginLock           *nibharness.PluginLockFile `json:"plugins_lock,omitempty"`
+	}{
+		ResearchPlanSnapshot: snapshot,
+		WorkspaceDir:         p.WorkspaceDir,
+		ResumeFromPhase:      p.ResumeFromPhase,
+		PluginLock:           p.PluginLock,
+	})
+}
+
+func (p *ResearchTaskPayload) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ResearchPlanSnapshot *encodedResearchPlan   `json:"research_plan_snapshot"`
+		ResearchPlan         json.RawMessage        `json:"research_plan"`
+		WorkspaceDir         string                 `json:"workspace_dir"`
+		ResumeFromPhase      string                 `json:"resume_from_phase,omitempty"`
+		PluginLock           *nibharness.PluginLockFile `json:"plugins_lock,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.WorkspaceDir = raw.WorkspaceDir
+	p.ResumeFromPhase = raw.ResumeFromPhase
+	p.PluginLock = raw.PluginLock
+	switch {
+	case raw.ResearchPlanSnapshot != nil:
+		plan, err := decodeResearchPlanSnapshot(*raw.ResearchPlanSnapshot)
+		if err != nil {
+			return err
+		}
+		p.ResearchPlan = plan
+	case len(raw.ResearchPlan) > 0 && string(raw.ResearchPlan) != "null":
+		var plan modulespec.ResearchPlan
+		if err := json.Unmarshal(raw.ResearchPlan, &plan); err != nil {
+			return fmt.Errorf("research: decode legacy research_plan: %w", err)
+		}
+		p.ResearchPlan = plan
+	}
+	return nil
+}
+
+func isZeroResearchPlan(plan modulespec.ResearchPlan) bool {
+	return plan.Config.PhaseMode == "" && plan.Config.Model == "" && plan.Provider == nil &&
+		plan.CollectionProvider == nil && plan.QCProvider == nil && plan.CollectionQCProvider == nil &&
+		plan.Harness == nil && plan.Sandbox == nil && plan.CollectionPhase == nil &&
+		plan.CollectionQCPhase == nil && plan.QCPhase == nil && plan.Config.QC == nil
+}
+
+func encodeResearchPlanSnapshot(plan modulespec.ResearchPlan) (*encodedResearchPlan, error) {
+	if plan.Config.QC != nil {
+		qc := *plan.Config.QC
+		if qc.Criteria.Type().Equals(cty.NilType) || qc.Criteria.IsNull() {
+			qc.Criteria = cty.MapValEmpty(cty.String)
+		}
+		plan.Config.QC = &qc
+	}
+	value, err := modulespec.EncodeResearchPlanValue(plan, false)
+	if err != nil {
+		return nil, fmt.Errorf("research: encode research plan snapshot: %w", err)
+	}
+	if value.IsMarked() {
+		value, _ = value.Unmark()
+	}
+	typeJSON, err := ctyjson.MarshalType(value.Type())
+	if err != nil {
+		return nil, fmt.Errorf("research: encode research plan type: %w", err)
+	}
+	valueJSON, err := ctyjson.Marshal(value, value.Type())
+	if err != nil {
+		return nil, fmt.Errorf("research: encode research plan value: %w", err)
+	}
+	return &encodedResearchPlan{Type: typeJSON, Value: valueJSON}, nil
+}
+
+func decodeResearchPlanSnapshot(encoded encodedResearchPlan) (modulespec.ResearchPlan, error) {
+	planType, err := ctyjson.UnmarshalType(encoded.Type)
+	if err != nil {
+		return modulespec.ResearchPlan{}, fmt.Errorf("research: decode research plan type: %w", err)
+	}
+	value, err := ctyjson.Unmarshal(encoded.Value, planType)
+	if err != nil {
+		return modulespec.ResearchPlan{}, fmt.Errorf("research: decode research plan value: %w", err)
+	}
+	plan, err := modulespec.DecodeResearchPlan(value)
+	if err != nil {
+		return modulespec.ResearchPlan{}, fmt.Errorf("research: decode research plan: %w", err)
+	}
+	return plan, nil
 }
 
 // PhaseToolRegistry supplies the phase-specific host tools exposed to a
