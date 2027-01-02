@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/r42/internal/cli"
+	"github.com/lonegunmanb/r42/internal/nibexec"
 	"github.com/lonegunmanb/r42/internal/tool/starlarktool"
 )
 
@@ -33,6 +34,13 @@ func restoreInterruptHandling(ctx context.Context, stop context.CancelFunc) {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, runtime cli.Runtime) int {
+	if len(args) >= 1 && args[0] == "nib-executor" {
+		if err := nibexec.Run(ctx, args[1:], stderr); err != nil {
+			writeError(stderr, err)
+			return cli.ExitFailure
+		}
+		return cli.ExitSuccess
+	}
 	if len(args) == 1 && args[0] == "--internal-starlark-worker" {
 		if err := starlarktool.Serve(ctx, stdin, stdout); err != nil {
 			writeError(stderr, err)
