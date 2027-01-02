@@ -17,6 +17,7 @@ import (
 	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/nibexec/taskapi"
 	phasegate "github.com/lonegunmanb/r42/internal/phasegate/gen"
+	internalplan "github.com/lonegunmanb/r42/internal/plan"
 	"github.com/lonegunmanb/r42/internal/provider"
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
 	"github.com/lonegunmanb/r42/internal/sandbox"
@@ -41,10 +42,12 @@ const (
 // typed fields such as provider headers and QC criteria survive the task JSON
 // boundary.
 type ResearchTaskPayload struct {
-	ResearchPlan    modulespec.ResearchPlan    `json:"-"`
-	WorkspaceDir    string                     `json:"workspace_dir"`
-	ResumeFromPhase string                     `json:"resume_from_phase,omitempty"`
-	PluginLock      *nibharness.PluginLockFile `json:"plugins_lock,omitempty"`
+	ResearchPlan    modulespec.ResearchPlan          `json:"-"`
+	WorkspaceDir    string                           `json:"workspace_dir"`
+	ResumeFromPhase string                           `json:"resume_from_phase,omitempty"`
+	PluginLock      *nibharness.PluginLockFile       `json:"plugins_lock,omitempty"`
+	ToolDefinitions map[string]internalplan.ToolSpec `json:"tool_definitions,omitempty"`
+	Secrets         map[string]string                `json:"secrets,omitempty"`
 }
 
 type encodedResearchPlan struct {
@@ -62,25 +65,31 @@ func (p ResearchTaskPayload) MarshalJSON() ([]byte, error) {
 		snapshot = encoded
 	}
 	return json.Marshal(struct {
-		ResearchPlanSnapshot *encodedResearchPlan       `json:"research_plan_snapshot,omitempty"`
-		WorkspaceDir         string                     `json:"workspace_dir"`
-		ResumeFromPhase      string                     `json:"resume_from_phase,omitempty"`
-		PluginLock           *nibharness.PluginLockFile `json:"plugins_lock,omitempty"`
+		ResearchPlanSnapshot *encodedResearchPlan             `json:"research_plan_snapshot,omitempty"`
+		WorkspaceDir         string                           `json:"workspace_dir"`
+		ResumeFromPhase      string                           `json:"resume_from_phase,omitempty"`
+		PluginLock           *nibharness.PluginLockFile       `json:"plugins_lock,omitempty"`
+		ToolDefinitions      map[string]internalplan.ToolSpec `json:"tool_definitions,omitempty"`
+		Secrets              map[string]string                `json:"secrets,omitempty"`
 	}{
 		ResearchPlanSnapshot: snapshot,
 		WorkspaceDir:         p.WorkspaceDir,
 		ResumeFromPhase:      p.ResumeFromPhase,
 		PluginLock:           p.PluginLock,
+		ToolDefinitions:      p.ToolDefinitions,
+		Secrets:              p.Secrets,
 	})
 }
 
 func (p *ResearchTaskPayload) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ResearchPlanSnapshot *encodedResearchPlan       `json:"research_plan_snapshot"`
-		ResearchPlan         json.RawMessage            `json:"research_plan"`
-		WorkspaceDir         string                     `json:"workspace_dir"`
-		ResumeFromPhase      string                     `json:"resume_from_phase,omitempty"`
-		PluginLock           *nibharness.PluginLockFile `json:"plugins_lock,omitempty"`
+		ResearchPlanSnapshot *encodedResearchPlan             `json:"research_plan_snapshot"`
+		ResearchPlan         json.RawMessage                  `json:"research_plan"`
+		WorkspaceDir         string                           `json:"workspace_dir"`
+		ResumeFromPhase      string                           `json:"resume_from_phase,omitempty"`
+		PluginLock           *nibharness.PluginLockFile       `json:"plugins_lock,omitempty"`
+		ToolDefinitions      map[string]internalplan.ToolSpec `json:"tool_definitions,omitempty"`
+		Secrets              map[string]string                `json:"secrets,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -88,6 +97,8 @@ func (p *ResearchTaskPayload) UnmarshalJSON(data []byte) error {
 	p.WorkspaceDir = raw.WorkspaceDir
 	p.ResumeFromPhase = raw.ResumeFromPhase
 	p.PluginLock = raw.PluginLock
+	p.ToolDefinitions = raw.ToolDefinitions
+	p.Secrets = raw.Secrets
 	switch {
 	case raw.ResearchPlanSnapshot != nil:
 		plan, err := decodeResearchPlanSnapshot(*raw.ResearchPlanSnapshot)
@@ -176,7 +187,9 @@ type PhaseToolRegistry interface {
 // PhaseToolRegistryFactory constructs a fresh phase tool registry for one
 // task execution and returns its cleanup handle. The cleanup runs when the
 // task exits, releasing task-scoped resources such as compiler temp dirs.
-type PhaseToolRegistryFactory func(plan modulespec.ResearchPlan) (PhaseToolRegistry, func() error)
+// Declared tool definitions and secrets come from the decoded task payload so
+// no task-scoped state is stored on long-lived singletons.
+type PhaseToolRegistryFactory func(plan modulespec.ResearchPlan, definitions map[string]internalplan.ToolSpec, secrets map[string]string) (PhaseToolRegistry, func() error)
 
 // FinalQCHook consumes the Final QC phase outcome and returns the authoritative
 // pass/revise verdict plus optional feedback. The default implementation passes
@@ -207,6 +220,13 @@ type PhaseToolMetadata struct {
 // lets registries classify host tools and mark trusted terminal controls.
 type PhaseToolMetadataProvider interface {
 	ToolMetadata(phase, toolName string) PhaseToolMetadata
+}
+
+// PhaseMCPServerProvider optionally materializes phase-scoped MCP server
+// configurations from task-resolved credentials. Only the collection phase may
+// expose MCP servers; every other phase must receive an empty slice.
+type PhaseMCPServerProvider interface {
+	SessionMCPServers(phase string, plan modulespec.ResearchPlan) ([]runtime.MCPServerConfig, error)
 }
 
 // NoopPhaseToolRegistry returns no domain-specific host tools.
@@ -311,7 +331,7 @@ func (e *ResearchExecutor) Execute(ctx context.Context, req *taskapi.ExecutionRe
 
 	tools := e.Tools
 	if e.ToolsFactory != nil {
-		factoryTools, cleanup := e.ToolsFactory(plan)
+		factoryTools, cleanup := e.ToolsFactory(plan, payload.ToolDefinitions, payload.Secrets)
 		if cleanup != nil {
 			defer func() { _ = cleanup() }()
 		}
@@ -641,6 +661,10 @@ func (e *ResearchExecutor) runPhase(
 	if err := validateRegistryToolNames(customSpecs, customHandlers); err != nil {
 		return session.PhaseOutcome{}, fmt.Errorf("research: build tools for phase %q: %w", phase, err)
 	}
+	mcpServers, err := phaseMCPServers(tools, phase, plan)
+	if err != nil {
+		return session.PhaseOutcome{}, fmt.Errorf("research: build MCP servers for phase %q: %w", phase, err)
+	}
 	phaseHarness, phaseProvider, phaseModel := phaseExecution(plan, phase)
 	sessionProvider, err := phaseRuntimeProvider(phaseProvider, phaseModel)
 	if err != nil {
@@ -699,6 +723,7 @@ func (e *ResearchExecutor) runPhase(
 		Provider:              sessionProvider,
 		ContextWindowTokens:   int64(plan.Config.ContextGovernor.ContextWindow),
 		AutoCompactTokenLimit: int64(plan.Config.ContextGovernor.AutoCompactTokenLimit),
+		MCPServers:            mcpServers,
 		ExcludedTools: runtime.ToolFilter{
 			Configured: true,
 			Names:      append([]string(nil), blocked...),
@@ -740,6 +765,24 @@ func (e *ResearchExecutor) runPhase(
 		return session.PhaseOutcome{}, fmt.Errorf("research: run phase %q: %w", phase, runErr)
 	}
 	return result.Outcome, nil
+}
+
+func phaseMCPServers(tools PhaseToolRegistry, phase string, plan modulespec.ResearchPlan) ([]runtime.MCPServerConfig, error) {
+	if strings.ToLower(strings.TrimSpace(phase)) != PhaseCollection {
+		return []runtime.MCPServerConfig{}, nil
+	}
+	provider, ok := tools.(PhaseMCPServerProvider)
+	if !ok {
+		return []runtime.MCPServerConfig{}, nil
+	}
+	servers, err := provider.SessionMCPServers(phase, plan)
+	if err != nil {
+		return nil, err
+	}
+	if servers == nil {
+		return []runtime.MCPServerConfig{}, nil
+	}
+	return servers, nil
 }
 
 func phaseExecution(plan modulespec.ResearchPlan, phase string) (harness.Spec, *provider.Config, string) {

@@ -20,6 +20,7 @@ import (
 	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/nibexec/research"
 	"github.com/lonegunmanb/r42/internal/nibexec/tools"
+	internalplan "github.com/lonegunmanb/r42/internal/plan"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
@@ -67,16 +68,24 @@ type ServerOptions struct {
 // container/AutoMTLS session opener.
 func NewServerWithOptions(opts ServerOptions) *Server {
 	server := NewServer()
-	opener := opts.SessionOpener
+	executor := newDefaultResearchExecutor(opts.SessionOpener)
+	_ = server.RegisterExecutor(research.ExecutorResearchV1, executor)
+	return server
+}
+
+func newDefaultResearchExecutor(opener research.SessionOpener) *research.ResearchExecutor {
 	if opener == nil {
 		opener = research.NewContainerSessionOpener()
 	}
 	executor := research.NewResearchExecutor(opener)
-	executor.ToolsFactory = func(_ modulespec.ResearchPlan) (research.PhaseToolRegistry, func() error) {
-		return tools.NewTaskToolRegistry(nil)
+	executor.ToolsFactory = func(
+		_ modulespec.ResearchPlan,
+		definitions map[string]internalplan.ToolSpec,
+		secrets map[string]string,
+	) (research.PhaseToolRegistry, func() error) {
+		return tools.NewTaskToolRegistry(secrets, tools.ToolDefinitionSet(definitions))
 	}
-	_ = server.RegisterExecutor(research.ExecutorResearchV1, executor)
-	return server
+	return executor
 }
 
 func parseEndpoint(endpoint string) (string, string, error) {

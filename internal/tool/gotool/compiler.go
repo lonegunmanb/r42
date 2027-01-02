@@ -95,7 +95,7 @@ func (c *Compiler) Compile(ctx context.Context, source string, dependencies ...s
 		_ = c.removeAll(buildDirectory)
 		return nil, fmt.Errorf("writing inline Go wrapper: %w", err)
 	}
-	if err = runGoGets(ctx, buildDirectory, declaredDependencies); err != nil {
+	if err = declareDependencies(ctx, buildDirectory, declaredDependencies); err != nil {
 		_ = c.removeAll(buildDirectory)
 		return nil, err
 	}
@@ -130,13 +130,13 @@ func moduleFile() string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-func runGoGets(ctx context.Context, directory string, dependencies []string) error {
+func declareDependencies(ctx context.Context, directory string, dependencies []string) error {
 	for _, dependency := range dependencies {
-		command := exec.CommandContext(ctx, "go", "get", dependency)
+		command := exec.CommandContext(ctx, "go", "mod", "edit", "-require="+dependency)
 		command.Dir = directory
 		command.Env = append(os.Environ(), "GO111MODULE=on", "GOWORK=off", "GOFLAGS=-mod=mod")
 		if output, err := command.CombinedOutput(); err != nil {
-			return fmt.Errorf("running go get %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
+			return fmt.Errorf("declaring Go module dependency %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
 		}
 	}
 	return nil

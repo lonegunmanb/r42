@@ -134,7 +134,7 @@ func checkPackage(source string, dependencies []string, fileSet *token.FileSet, 
 	if err = os.WriteFile(filepath.Join(directory, "main.go"), []byte(wrapperSource(source)), 0o600); err != nil {
 		return nil, fmt.Errorf("writing Go module analysis source: %w", err)
 	}
-	if err = runGoGets(context.Background(), directory, dependencies); err != nil {
+	if err = declareDependencies(context.Background(), directory, dependencies); err != nil {
 		return nil, err
 	}
 	loaded, err := packages.Load(&packages.Config{

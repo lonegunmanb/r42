@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +36,21 @@ type ToolDefinitionProvider interface {
 	ToolDefinitions() map[string]internalplan.ToolSpec
 }
 
+// ToolDefinitionSet adapts a task's declared go_tool and external_tool
+// definitions to the registry provider extension points.
+type ToolDefinitionSet map[string]internalplan.ToolSpec
+
+// ToolDefinitions returns the task-scoped tool definitions.
+func (s ToolDefinitionSet) ToolDefinitions() map[string]internalplan.ToolSpec {
+	return map[string]internalplan.ToolSpec(s)
+}
+
+// ToolsForPhase contributes no additional tools; definitions are attached when
+// the registry is constructed.
+func (ToolDefinitionSet) ToolsForPhase(context.Context, string, modulespec.ResearchPlan, string) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, error) {
+	return nil, nil, nil
+}
+
 // TaskToolRegistry is the per-task host tool registry. It owns the task's
 // redactor, quota counters, and inline Go compiler, so callers construct one per
 // Execute and invoke the returned cleanup when the task exits.
@@ -56,6 +72,7 @@ type TaskToolRegistry struct {
 var (
 	_ research.PhaseToolRegistry         = (*TaskToolRegistry)(nil)
 	_ research.PhaseToolMetadataProvider = (*TaskToolRegistry)(nil)
+	_ research.PhaseMCPServerProvider    = (*TaskToolRegistry)(nil)
 )
 
 // NewTaskToolRegistry builds a task-scoped host tool registry with its own
@@ -317,6 +334,46 @@ func (r *TaskToolRegistry) definitionsForPhase(phase string, plan modulespec.Res
 		}
 	}
 	return result, nil
+}
+
+// SessionMCPServers materializes the task's MCP servers for the given phase.
+// It resolves credential references from task-provided secrets first and falls
+// back to the process environment for env-style references.
+func (r *TaskToolRegistry) SessionMCPServers(phase string, plan modulespec.ResearchPlan) ([]runtime.MCPServerConfig, error) {
+	return BuildSessionMCPServers(phase, plan, resolveTaskSecrets(plan, r.secrets))
+}
+
+// resolveTaskSecrets combines explicit task secrets with environment-resolved
+// MCP credential references without mutating the provided map.
+func resolveTaskSecrets(plan modulespec.ResearchPlan, provided map[string]string) map[string]string {
+	resolved := maps.Clone(provided)
+	if resolved == nil {
+		resolved = make(map[string]string)
+	}
+	for _, server := range plan.MCPServers {
+		if server.HTTP != nil && server.HTTP.BearerTokenRef != nil {
+			addEnvSecret(resolved, *server.HTTP.BearerTokenRef)
+		}
+		if server.Stdio != nil {
+			for _, reference := range server.Stdio.EnvRefs {
+				addEnvSecret(resolved, reference)
+			}
+		}
+	}
+	return resolved
+}
+
+func addEnvSecret(resolved map[string]string, reference string) {
+	reference = strings.TrimSpace(reference)
+	if reference == "" {
+		return
+	}
+	if _, exists := resolved[reference]; exists {
+		return
+	}
+	if value, ok := os.LookupEnv(reference); ok && value != "" {
+		resolved[reference] = value
+	}
 }
 
 // BuildSessionMCPServers materializes credential-bearing MCP server
