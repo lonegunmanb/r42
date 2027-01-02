@@ -48,6 +48,11 @@ type SessionOpener interface {
 // AutoMTLS container sessions for each research phase.
 type ContainerSessionOpener struct {
 	Installer *harnessinstaller.Installer
+	// CacheRoot optionally overrides the installer cache root for tests or
+	// callers with a custom cache location.
+	CacheRoot string
+	// ReleaseFetcher optionally overrides the installer release fetcher.
+	ReleaseFetcher nibharness.ReleaseFetcher
 	// Launcher overrides plugin launch after installer.Prepare. Nil uses the
 	// production AutoMTLS launcher.
 	Launcher func(ctx context.Context, prepared harnessinstaller.PreparedPlugin, req PhaseOpenRequest) (runtime.Opener, func() error, error)
@@ -58,6 +63,9 @@ type ContainerSessionOpener struct {
 func NewContainerSessionOpener() *ContainerSessionOpener {
 	return &ContainerSessionOpener{Installer: harnessinstaller.NewInstaller()}
 }
+
+var newContainerRunnerFunc = runtime.NewContainerRunnerFunc
+var newHostSubprocessRunner = runtime.NewHostSubprocessRunner
 
 // OpenPhase prepares the phase harness plugin and opens a runtime opener.
 func (o *ContainerSessionOpener) OpenPhase(ctx context.Context, req PhaseOpenRequest) (runtime.Opener, func() error, error) {
@@ -81,8 +89,10 @@ func (o *ContainerSessionOpener) OpenPhase(ctx context.Context, req PhaseOpenReq
 	}
 	platform := harnessinstaller.Platform{OS: goruntime.GOOS, Arch: goruntime.GOARCH}
 	prepared, err := installer.Prepare(ctx, harnessCfg, platform, harnessinstaller.ResolveOptions{
-		WorkingDir: workspaceDir,
-		LockFile:   req.PluginLock,
+		WorkingDir:     workspaceDir,
+		CacheRoot:      strings.TrimSpace(o.CacheRoot),
+		LockFile:       req.PluginLock,
+		ReleaseFetcher: o.ReleaseFetcher,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("research: prepare harness plugin for phase %q: %w", req.Phase, err)
@@ -118,20 +128,24 @@ func launchPreparedPlugin(ctx context.Context, prepared harnessinstaller.Prepare
 					hostCmd.Stdin = cmd.Stdin
 				}
 			}
-			return runtime.NewHostSubprocessRunner(logger, hostCmd)
+			return newHostSubprocessRunner(logger, hostCmd)
 		}
 		return launchClientConfig(ctx, cfg)
 	}
-	layout := sandboxruntime.SessionMountLayout{
+	layout := containerSessionMountLayout(req, prepared)
+	cfg.RunnerFunc = newContainerRunnerFunc(layout, "")
+	return launchClientConfig(ctx, cfg)
+}
+
+func containerSessionMountLayout(req PhaseOpenRequest, prepared harnessinstaller.PreparedPlugin) sandboxruntime.SessionMountLayout {
+	return sandboxruntime.SessionMountLayout{
 		Sandbox:          toSandboxRuntimeConfig(req.Sandbox),
 		HostOS:           goruntime.GOOS,
 		Entrypoint:       prepared.ContainerPath,
 		WorkingDir:       sandboxruntime.DefaultContainerWorkingDir,
-		HostWorkspaceDir: workspaceDir,
+		HostWorkspaceDir: strings.TrimSpace(req.WorkspaceDir),
 		HarnessDir:       prepared.HostDir,
 	}
-	cfg.RunnerFunc = runtime.NewContainerRunnerFunc(layout, "")
-	return launchClientConfig(ctx, cfg)
 }
 
 type launchResult struct {
@@ -143,19 +157,61 @@ func launchClientConfig(ctx context.Context, cfg *plugin.ClientConfig) (runtime.
 	if cfg == nil || cfg.RunnerFunc == nil {
 		return nil, nil, errors.New("research: plugin client config requires a runner")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	originalRunner := cfg.RunnerFunc
 	var (
-		runnerMu sync.Mutex
-		runner   pluginrunner.Runner
+		runnerMu    sync.Mutex
+		runner      pluginrunner.Runner
+		stopped     bool
+		shutdownErr error
 	)
-	cfg.RunnerFunc = func(logger hclog.Logger, cmd *exec.Cmd, tmpDir string) (pluginrunner.Runner, error) {
-		started, err := originalRunner(logger, cmd, tmpDir)
-		if err == nil {
+	stopRunner := func(current pluginrunner.Runner) error {
+		if current == nil {
+			return nil
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return current.Kill(stopCtx)
+	}
+	shutdown := func() {
+		runnerMu.Lock()
+		if stopped {
+			runnerMu.Unlock()
+			return
+		}
+		stopped = true
+		current := runner
+		runnerMu.Unlock()
+		if err := stopRunner(current); err != nil {
 			runnerMu.Lock()
-			runner = started
+			shutdownErr = err
 			runnerMu.Unlock()
 		}
-		return started, err
+	}
+	cfg.RunnerFunc = func(logger hclog.Logger, cmd *exec.Cmd, tmpDir string) (pluginrunner.Runner, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		started, err := originalRunner(logger, cmd, tmpDir)
+		if err != nil {
+			return nil, err
+		}
+		owned := &onceKillRunner{Runner: started}
+		runnerMu.Lock()
+		if stopped {
+			runnerMu.Unlock()
+			_ = stopRunner(owned)
+			return nil, context.Canceled
+		}
+		runner = owned
+		runnerMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			shutdown()
+			return nil, err
+		}
+		return &ctxCheckedRunner{Runner: owned, ctx: ctx}, nil
 	}
 	client := plugin.NewClient(cfg)
 	resultCh := make(chan launchResult, 1)
@@ -181,24 +237,9 @@ func launchClientConfig(ctx context.Context, cfg *plugin.ClientConfig) (runtime.
 		}
 		resultCh <- launchResult{rpc: rpc}
 	}()
-	forceStop := func() {
-		runnerMu.Lock()
-		current := runner
-		runnerMu.Unlock()
-		if current == nil {
-			return
-		}
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if stopper, ok := current.(interface{ ForceStop(context.Context) error }); ok {
-			_ = stopper.ForceStop(stopCtx)
-		} else {
-			_ = current.Kill(stopCtx)
-		}
-		cancel()
-	}
 	select {
 	case <-ctx.Done():
-		forceStop()
+		shutdown()
 		select {
 		case <-resultCh:
 			client.Kill()
@@ -207,7 +248,7 @@ func launchClientConfig(ctx context.Context, cfg *plugin.ClientConfig) (runtime.
 		return nil, nil, ctx.Err()
 	case res := <-resultCh:
 		if res.err != nil {
-			forceStop()
+			shutdown()
 			client.Kill()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, nil, ctxErr
@@ -218,13 +259,54 @@ func launchClientConfig(ctx context.Context, cfg *plugin.ClientConfig) (runtime.
 		var cleanupOnce sync.Once
 		cleanup := func() error {
 			cleanupOnce.Do(func() {
-				forceStop()
+				shutdown()
 				client.Kill()
 			})
-			return nil
+			runnerMu.Lock()
+			defer runnerMu.Unlock()
+			return shutdownErr
 		}
 		return opener, cleanup, nil
 	}
+}
+
+// ctxCheckedRunner prevents a plugin process from starting after the caller's
+// context has already been canceled.
+type ctxCheckedRunner struct {
+	pluginrunner.Runner
+	ctx context.Context
+}
+
+func (r *ctxCheckedRunner) Start(ctx context.Context) error {
+	if r == nil || r.Runner == nil {
+		return errors.New("research: plugin runner is required")
+	}
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	return r.Runner.Start(ctx)
+}
+
+// onceKillRunner makes shutdown idempotent across the cancellation path and
+// go-plugin's own failure cleanup so a partially started plugin is stopped once.
+type onceKillRunner struct {
+	pluginrunner.Runner
+	once sync.Once
+	err  error
+}
+
+func (r *onceKillRunner) Kill(ctx context.Context) error {
+	r.once.Do(func() {
+		r.err = r.Runner.Kill(ctx)
+	})
+	return r.err
+}
+
+func (r *onceKillRunner) ForceStop(ctx context.Context) error {
+	return r.Kill(ctx)
 }
 
 // toSandboxRuntimeConfig maps the r42 sandbox spec onto the sofa sandbox runtime

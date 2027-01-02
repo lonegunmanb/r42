@@ -235,6 +235,7 @@ type ResearchExecutor struct {
 
 type phaseHandoffState struct {
 	collectionGaps   []string
+	degradedGaps     []string
 	researchFeedback string
 	degraded         bool
 }
@@ -335,6 +336,9 @@ func (e *ResearchExecutor) Execute(ctx context.Context, req *taskapi.ExecutionRe
 		case "complete":
 			if ctrl.UnresolvedCollectionGaps {
 				handoff.degraded = true
+				if len(handoff.degradedGaps) == 0 {
+					handoff.degradedGaps = append([]string(nil), handoff.collectionGaps...)
+				}
 			}
 			return emitTerminalOutcome(emit, now, model.TaskStatusSucceeded, completionDigest(handoff))
 		case "failed":
@@ -386,8 +390,12 @@ func completionDigest(handoff phaseHandoffState) string {
 	if !handoff.degraded {
 		return "COMPLETE"
 	}
-	gaps := make([]string, 0, len(handoff.collectionGaps))
-	for _, gap := range handoff.collectionGaps {
+	gaps := make([]string, 0, len(handoff.degradedGaps)+len(handoff.collectionGaps))
+	source := handoff.degradedGaps
+	if len(source) == 0 {
+		source = handoff.collectionGaps
+	}
+	for _, gap := range source {
 		if text := strings.TrimSpace(gap); text != "" {
 			gaps = append(gaps, text)
 		}
@@ -517,6 +525,9 @@ func (s *phaseHandoffState) apply(phase string, transition phaseTransition) {
 	}
 	if transition.degraded {
 		s.degraded = true
+		if len(transition.collectionGaps) > 0 {
+			s.degradedGaps = append([]string(nil), transition.collectionGaps...)
+		}
 	}
 	if phase == PhaseResearch {
 		s.researchFeedback = ""
@@ -987,10 +998,13 @@ func registryToolMetadata(
 		if md.Role == "" {
 			md.Role = PhaseToolRoleBusiness
 		}
+		if md.Role == PhaseToolRoleTerminal {
+			md.Terminal = true
+		}
 		if md.QuotaKey == "" {
 			md.QuotaKey = name
 		}
-		if !md.Terminal && isTrustedTerminalTool(name, specByName[name]) {
+		if !md.Terminal && md.Role == PhaseToolRoleBusiness && isTrustedTerminalTool(name, specByName[name]) {
 			md.Role = PhaseToolRoleTerminal
 			md.Terminal = true
 		}
