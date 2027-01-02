@@ -81,7 +81,7 @@ func TestCollectionAndQCProjection_CollectionProtocol(t *testing.T) {
 
 	registry, cleanup := NewTaskToolRegistry(nil)
 	t.Cleanup(func() { require.NoError(t, cleanup()) })
-	taskRegistry := registry.(*TaskToolRegistry)
+	taskRegistry := mustTaskToolRegistry(t, registry)
 	workDir := t.TempDir()
 	plan := modulespec.ResearchPlan{Config: researchspec.Config{
 		CollectionBatchSize: 10,
@@ -116,7 +116,7 @@ func TestCollectionAndQCProjection_CollectionProtocol(t *testing.T) {
 
 	// Save artifact exclusively and prompt checkpoint once batch is reached.
 	var savedID string
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		out = callTool(t, handlers["r42_save_artifact"], "r42_save_artifact", map[string]any{
 			"artifact_path": filepath.Join("sources", "evidence-"+string(rune('a'+i))+".md"),
 			"content":       "material",
@@ -183,7 +183,7 @@ func TestCollectionAndQCProjection_CollectionRoundGateAndHook(t *testing.T) {
 
 	registry, cleanup := NewTaskToolRegistry(nil)
 	t.Cleanup(func() { require.NoError(t, cleanup()) })
-	taskRegistry := registry.(*TaskToolRegistry)
+	taskRegistry := mustTaskToolRegistry(t, registry)
 	workDir := t.TempDir()
 	plan := modulespec.ResearchPlan{Config: researchspec.Config{
 		CollectionBatchSize: 1,
@@ -254,7 +254,7 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 
 		registry, cleanup := NewTaskToolRegistry(nil)
 		t.Cleanup(func() { require.NoError(t, cleanup()) })
-		taskRegistry := registry.(*TaskToolRegistry)
+		taskRegistry := mustTaskToolRegistry(t, registry)
 		taskRegistry.SetArtifactRegistry(shared)
 		taskRegistry.AuthorizeArtifact(authorized.ID)
 
@@ -326,7 +326,7 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 
 		registry, cleanup := NewTaskToolRegistry(nil)
 		t.Cleanup(func() { require.NoError(t, cleanup()) })
-		taskRegistry := registry.(*TaskToolRegistry)
+		taskRegistry := mustTaskToolRegistry(t, registry)
 		taskRegistry.SetArtifactRegistry(shared)
 		taskRegistry.AuthorizeArtifact(parent.ID)
 
@@ -365,7 +365,7 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 
 		registry, cleanup := NewTaskToolRegistry(nil)
 		t.Cleanup(func() { require.NoError(t, cleanup()) })
-		taskRegistry := registry.(*TaskToolRegistry)
+		taskRegistry := mustTaskToolRegistry(t, registry)
 		taskRegistry.SetArtifactRegistry(shared)
 		taskRegistry.AuthorizeArtifact(record.ID)
 
@@ -403,7 +403,7 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 
 		registry, cleanup := NewTaskToolRegistry(map[string]string{"SECRET": secret})
 		t.Cleanup(func() { require.NoError(t, cleanup()) })
-		taskRegistry := registry.(*TaskToolRegistry)
+		taskRegistry := mustTaskToolRegistry(t, registry)
 		taskRegistry.SetArtifactRegistry(shared)
 		taskRegistry.AuthorizeArtifact(record.ID)
 
@@ -436,7 +436,7 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 		assert.NotContains(t, expand.TextResultForLLM, secret)
 		assert.Contains(t, expand.TextResultForLLM, "[redacted]")
 	})
-
+	//nolint:paralleltest // goleak.VerifyNone must observe this subtest without concurrent package tests.
 	t.Run("Probe5_ConcurrentReadAndSearch", func(t *testing.T) {
 		defer goleak.VerifyNone(t)
 
@@ -456,7 +456,7 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 
 		registry, cleanup := NewTaskToolRegistry(nil)
 		t.Cleanup(func() { require.NoError(t, cleanup()) })
-		taskRegistry := registry.(*TaskToolRegistry)
+		taskRegistry := mustTaskToolRegistry(t, registry)
 		taskRegistry.SetArtifactRegistry(shared)
 		for _, id := range ids {
 			taskRegistry.AuthorizeArtifact(id)
@@ -464,19 +464,40 @@ func TestCollectionAndQCProjection_Adversarial(t *testing.T) {
 		_, handlers, err := registry.ToolsForPhase(context.Background(), research.PhaseFinalQC, modulespec.ResearchPlan{}, workDir)
 		require.NoError(t, err)
 
+		readArgs, err := json.Marshal(map[string]any{"id": ids[0], "max_bytes": 64})
+		require.NoError(t, err)
+		searchArgs, err := json.Marshal(map[string]any{"pattern": "concurrent"})
+		require.NoError(t, err)
+
+		type toolResult struct {
+			out runtime.ToolOutput
+			err error
+		}
+		results := make(chan toolResult, 32)
 		var wg sync.WaitGroup
 		for range 16 {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				callTool(t, handlers["r42_read_artifact"], "r42_read_artifact", map[string]any{"id": ids[0], "max_bytes": 64})
+				out, err := handlers["r42_read_artifact"](context.Background(), runtime.ToolInvocation{
+					ToolName: "r42_read_artifact", ArgumentsJSON: readArgs,
+				})
+				results <- toolResult{out: out, err: err}
 			}()
 			go func() {
 				defer wg.Done()
-				callTool(t, handlers["r42_search_artifacts"], "r42_search_artifacts", map[string]any{"pattern": "concurrent"})
+				out, err := handlers["r42_search_artifacts"](context.Background(), runtime.ToolInvocation{
+					ToolName: "r42_search_artifacts", ArgumentsJSON: searchArgs,
+				})
+				results <- toolResult{out: out, err: err}
 			}()
 		}
 		wg.Wait()
+		close(results)
+		for result := range results {
+			require.NoError(t, result.err)
+			assert.Equal(t, runtime.HostToolResultSuccess, result.out.ResultType, result.out.TextResultForLLM)
+		}
 	})
 }
 
@@ -485,7 +506,7 @@ func TestCollectionAndQCProjection_FinalQCSubmitterSeam(t *testing.T) {
 
 	registry, cleanup := NewTaskToolRegistry(nil)
 	t.Cleanup(func() { require.NoError(t, cleanup()) })
-	taskRegistry := registry.(*TaskToolRegistry)
+	taskRegistry := mustTaskToolRegistry(t, registry)
 	workDir := t.TempDir()
 	plan := modulespec.ResearchPlan{Config: researchspec.Config{
 		Starlark: researchspec.DefaultStarlarkConfig(),
@@ -496,7 +517,9 @@ func TestCollectionAndQCProjection_FinalQCSubmitterSeam(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, handlers, "r42_submit_final_qc")
 
-	taskRegistry.SetQCLedgerSubmitter(fakeQCLedgerSubmitter{accepted: true})
+	taskRegistry.SetQCLedgerSubmitter(QCLedgerSubmitterFunc(func(context.Context, []byte) (bool, []byte, corespec.ToolResponse[json.RawMessage]) {
+		return true, []byte(`{"verdict":"pass","findings":[],"summary":"ok"}`), corespec.ToolResponse[json.RawMessage]{Accepted: true}
+	}))
 	_, handlers, err = registry.ToolsForPhase(context.Background(), research.PhaseFinalQC, plan, workDir)
 	require.NoError(t, err)
 	require.Contains(t, handlers, "r42_submit_final_qc")
@@ -504,22 +527,15 @@ func TestCollectionAndQCProjection_FinalQCSubmitterSeam(t *testing.T) {
 	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
 	assert.Contains(t, out.TextResultForLLM, `"verdict":"pass"`)
 
-	taskRegistry.SetQCLedgerSubmitter(fakeQCLedgerSubmitter{accepted: false})
+	taskRegistry.SetQCLedgerSubmitter(QCLedgerSubmitterFunc(func(context.Context, []byte) (bool, []byte, corespec.ToolResponse[json.RawMessage]) {
+		return false, nil, corespec.ToolResponse[json.RawMessage]{Issues: []corespec.Issue{{Code: "invalid_ledger", Message: "bad"}}}
+	}))
 	_, handlers, err = registry.ToolsForPhase(context.Background(), research.PhaseFinalQC, plan, workDir)
 	require.NoError(t, err)
 	rejected := callTool(t, handlers["r42_submit_final_qc"], "r42_submit_final_qc", map[string]any{"verdict": "pass", "summary": ""})
 	assert.Equal(t, runtime.HostToolResultFailure, rejected.ResultType)
 	assert.Contains(t, rejected.TextResultForLLM, `"accepted":false`)
 	assert.Contains(t, rejected.TextResultForLLM, "invalid_ledger")
-}
-
-type fakeQCLedgerSubmitter struct{ accepted bool }
-
-func (f fakeQCLedgerSubmitter) SubmitFinalQC(context.Context, []byte) (bool, []byte, corespec.ToolResponse[json.RawMessage]) {
-	if !f.accepted {
-		return false, nil, corespec.ToolResponse[json.RawMessage]{Issues: []corespec.Issue{{Code: "invalid_ledger", Message: "bad"}}}
-	}
-	return true, []byte(`{"verdict":"pass","findings":[],"summary":"ok"}`), corespec.ToolResponse[json.RawMessage]{Accepted: true}
 }
 
 func specNames(specs []runtime.HostToolSpec) []string {
@@ -537,4 +553,11 @@ func callTool(t *testing.T, handler runtime.ToolHandler, name string, args map[s
 	out, err := handler(context.Background(), runtime.ToolInvocation{ToolName: name, ArgumentsJSON: encoded})
 	require.NoError(t, err)
 	return out
+}
+
+func mustTaskToolRegistry(t *testing.T, registry research.PhaseToolRegistry) *TaskToolRegistry {
+	t.Helper()
+	taskRegistry, ok := registry.(*TaskToolRegistry)
+	require.True(t, ok)
+	return taskRegistry
 }

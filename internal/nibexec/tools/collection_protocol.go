@@ -523,7 +523,7 @@ func (p *protocolProvider) collectionQCVerdictTool(collectionContext *collection
 		}
 		var args collectionQCVerdictArgs
 		if err := decodeToolArguments(call.ArgumentsJSON, &args); err != nil {
-			return encodeTerminalResponse(corespec.ToolResponse[collectionQCVerdictOutput]{Issues: []corespec.Issue{{Code: "invalid_arguments", Message: err.Error()}}}), nil
+			return encodeTerminalRejection[collectionQCVerdictOutput]("invalid_arguments", err.Error()), nil
 		}
 		checkpoint, ok := p.lastCheckpointOutput()
 		if !ok {

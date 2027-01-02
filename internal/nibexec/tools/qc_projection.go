@@ -737,6 +737,12 @@ func encodeTerminalResponse[T any](resp corespec.ToolResponse[T]) runtime.ToolOu
 	return out
 }
 
+func encodeTerminalRejection[T any](code, message string) runtime.ToolOutput {
+	return encodeTerminalResponse(corespec.ToolResponse[T]{
+		Issues: []corespec.Issue{{Code: code, Message: message}},
+	})
+}
+
 func firstIssueMessage(issues []corespec.Issue) string {
 	for _, issue := range issues {
 		if message := strings.TrimSpace(issue.Message); message != "" {
