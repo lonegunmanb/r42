@@ -134,7 +134,7 @@ func checkPackage(source string, dependencies []string, fileSet *token.FileSet, 
 	if err = os.WriteFile(filepath.Join(directory, "main.go"), []byte(wrapperSource(source)), 0o600); err != nil {
 		return nil, fmt.Errorf("writing Go module analysis source: %w", err)
 	}
-	if err = declareDependencies(context.Background(), directory, dependencies); err != nil {
+	if err = declareDependencies(context.Background(), directory, source, dependencies); err != nil {
 		return nil, err
 	}
 	loaded, err := packages.Load(&packages.Config{
@@ -198,6 +198,23 @@ func validateImports(file *ast.File, dependencies []string) error {
 		}
 	}
 	return nil
+}
+
+func importedPackagePaths(source string) ([]string, error) {
+	fileSet := token.NewFileSet()
+	file, err := parser.ParseFile(fileSet, "tool.go", "package main\n"+source, parser.ImportsOnly)
+	if err != nil {
+		return nil, fmt.Errorf("parsing inline Go tool imports: %w", err)
+	}
+	paths := make([]string, 0, len(file.Imports))
+	for _, importSpec := range file.Imports {
+		path, err := strconv.Unquote(importSpec.Path.Value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid import path %s: %w", importSpec.Path.Value, err)
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
 }
 
 func dependencyDeclared(importPath string, dependencies []string) bool {

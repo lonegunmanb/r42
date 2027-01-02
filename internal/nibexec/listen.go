@@ -56,10 +56,15 @@ func Run(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	defer cleanup()
-	return serveGRPC(ctx, newGRPCServer(NewServerWithOptions(ServerOptions{})), listener)
+	return serveGRPC(ctx, newGRPCServer(NewServerWithOptions(ServerOptions{
+		SecretResolver: defaultSecretResolver(),
+	})), listener)
 }
 
 // ServerOptions configures optional dependencies of the nib-executor server.
+// A nil SecretResolver falls back to the host-backed resolver, which resolves
+// only SecretRefs declared on the assignment from host environment variables
+// authorized by the owner namespace policy.
 type ServerOptions struct {
 	SessionOpener  research.SessionOpener
 	SecretResolver nibsecrets.SecretResolver
@@ -79,6 +84,9 @@ func newDefaultResearchExecutor(opener research.SessionOpener, resolver nibsecre
 	if opener == nil {
 		opener = research.NewContainerSessionOpener()
 	}
+	if resolver == nil {
+		resolver = defaultSecretResolver()
+	}
 	executor := research.NewResearchExecutor(opener)
 	executor.SecretResolver = resolver
 	executor.ToolsFactory = func(
@@ -89,6 +97,10 @@ func newDefaultResearchExecutor(opener research.SessionOpener, resolver nibsecre
 		return tools.NewTaskToolRegistryFromResolved(resolvedSecrets, tools.ToolDefinitionSet(definitions))
 	}
 	return executor
+}
+
+func defaultSecretResolver() nibsecrets.SecretResolver {
+	return nibsecrets.NewHostResolver(nibsecrets.HostResolverOptions{})
 }
 
 func parseEndpoint(endpoint string) (string, string, error) {

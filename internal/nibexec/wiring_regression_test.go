@@ -383,15 +383,76 @@ func TestDefaultExecutor_MCPCredentialsFromAuthorizedSecretRefs(t *testing.T) {
 		assert.Empty(t, opener.config(phase).MCPServers, "phase %s must not receive MCP servers", phase)
 	}
 
-	t.Run("default executor fails closed despite ambient env", func(t *testing.T) {
+	t.Run("default executor resolves authorized ref from host env", func(t *testing.T) {
 		t.Setenv(bearerRef, secretValue)
 		defaultOpener := &captureSessionOpener{}
 		defaultExecutor := defaultExecutorForTest(t, defaultOpener)
-		err := executeRegressionSpec(t, defaultExecutor, decoded)
+		require.NoError(t, executeRegressionSpec(t, defaultExecutor, decoded))
+
+		collection := defaultOpener.config(research.PhaseCollection)
+		require.Len(t, collection.MCPServers, 1)
+		require.NotNil(t, collection.MCPServers[0].HTTP)
+		assert.Equal(t, "Bearer "+secretValue, collection.MCPServers[0].HTTP.Headers["Authorization"])
+		for _, phase := range []string{research.PhaseCollectionQC, research.PhaseResearch, research.PhaseFinalQC} {
+			assert.Empty(t, defaultOpener.config(phase).MCPServers, "phase %s must not receive MCP servers", phase)
+		}
+	})
+
+	t.Run("default executor fails when declared source is missing", func(t *testing.T) {
+		const missingRef = "R42_TEST_MCP_MISSING_SOURCE_019A"
+		t.Setenv(missingRef, "")
+		missingRefPtr := missingRef
+		missingPlan := regressionPlan()
+		missingPlan.MCPServers = []mcp.Config{{
+			Name: "missing-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+			HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: &missingRefPtr},
+		}}
+		missingPayload := marshalRegressionPayload(t, missingPlan, t.TempDir(), nil)
+		missingSpec := regressionTaskSpec(missingPayload)
+		missingSpec.SecretRefs = []model.SecretRef{{
+			Name: missingRef, Source: missingRef, Scope: model.SecretScopeHarnessEnv,
+		}}
+		missingOpener := &captureSessionOpener{}
+		missingExecutor := defaultExecutorForTest(t, missingOpener)
+		err := executeRegressionSpec(t, missingExecutor, missingSpec)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "task secret resolver is not configured")
+		assert.Contains(t, err.Error(), "SECRET_SOURCE_EMPTY")
 		assert.NotContains(t, err.Error(), secretValue)
-		assert.Empty(t, defaultOpener.config(research.PhaseCollection).MCPServers)
+		assert.Empty(t, missingOpener.config(research.PhaseCollection).MCPServers)
+	})
+
+	t.Run("default executor rejects unauthorized host source", func(t *testing.T) {
+		const foreignRef = "FOREIGN_DEFAULT_MCP_BEARER"
+		t.Setenv(foreignRef, secretValue)
+		foreignRefPtr := foreignRef
+		foreignPlan := regressionPlan()
+		foreignPlan.MCPServers = []mcp.Config{{
+			Name: "foreign-default-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+			HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: &foreignRefPtr},
+		}}
+		foreignPayload := marshalRegressionPayload(t, foreignPlan, t.TempDir(), nil)
+		foreignSpec := regressionTaskSpec(foreignPayload)
+		foreignSpec.SecretRefs = []model.SecretRef{{
+			Name: foreignRef, Source: foreignRef, Scope: model.SecretScopeHarnessEnv,
+		}}
+		foreignOpener := &captureSessionOpener{}
+		foreignExecutor := defaultExecutorForTest(t, foreignOpener)
+		err := executeRegressionSpec(t, foreignExecutor, foreignSpec)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SECRET_OWNER_UNAUTHORIZED")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, foreignOpener.config(research.PhaseCollection).MCPServers)
+	})
+
+	t.Run("default executor ignores undeclared ambient env", func(t *testing.T) {
+		t.Setenv(bearerRef, secretValue)
+		undeclaredOpener := &captureSessionOpener{}
+		undeclaredExecutor := defaultExecutorForTest(t, undeclaredOpener)
+		err := executeRegressionSpec(t, undeclaredExecutor, regressionTaskSpec(payload))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not set")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, undeclaredOpener.config(research.PhaseCollection).MCPServers)
 	})
 
 	t.Run("absent ref fails closed despite ambient env", func(t *testing.T) {

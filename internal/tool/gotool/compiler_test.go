@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -190,6 +191,49 @@ func Value() string { return "fixture-output-019a" }
 	assert.Equal(t, "fixture-output-019a", output)
 }
 
+func TestCompilerBuildsVersionedSubpackageDependencyFromFileProxy(t *testing.T) {
+	const modulePath = "example.com/mod"
+	const version = "v1.0.0"
+	const selector = "example.com/mod/subpkg@v1.0.0"
+	const source = `import (
+    "context"
+    "example.com/mod/subpkg"
+)
+
+type Input struct{}
+type Output string
+
+func Invoke(context.Context, Input) (ToolResponse[Output], error) {
+    output := Output(subpkg.Value())
+    return ToolResponse[Output]{Accepted: true, Output: &output}, nil
+}`
+
+	proxyURL := newFileModuleProxy(t, modulePath, version, map[string]string{
+		"subpkg/subpkg.go": "package subpkg\n\nfunc Value() string { return \"subpkg-fixture-output-019a\" }\n",
+	})
+	t.Setenv("GOPROXY", proxyURL)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GOTOOLCHAIN", "local")
+
+	analysis, err := AnalyzeWithDependencies(source, []string{selector})
+	require.NoError(t, err)
+	assert.True(t, analysis.OutputType.Equals(cty.String))
+
+	compiler, err := NewCompiler()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compiler.Close() })
+
+	program, err := compiler.Compile(t.Context(), source, selector)
+	require.NoError(t, err)
+	response, err := program.Invoke(t.Context(), json.RawMessage(`{}`), t.TempDir())
+	require.NoError(t, err)
+	require.NotNil(t, response.Output)
+	var output string
+	require.NoError(t, json.Unmarshal(*response.Output, &output))
+	assert.Equal(t, "subpkg-fixture-output-019a", output)
+}
+
 func TestCompilerPinnedUnusedDependencyDoesNotRequireModuleCache(t *testing.T) {
 	t.Setenv("GOMODCACHE", t.TempDir())
 	t.Setenv("GOPROXY", "off")
@@ -219,9 +263,11 @@ func TestCompilerRejectsInvalidDependencySelector(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = compiler.Close() })
 
-	_, err = compiler.Compile(t.Context(), readFixture(t, "decision.go.txt"), "-u")
-	require.Error(t, err)
-	assert.ErrorContains(t, err, `invalid Go module dependency "-u"`)
+	for _, dependency := range []string{"-u", "@v1.0.0", "example.com/mod@", "example.com/mod@v1.0.0@v2.0.0"} {
+		_, err = compiler.Compile(t.Context(), readFixture(t, "decision.go.txt"), dependency)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `invalid Go module dependency "`+dependency+`"`)
+	}
 }
 
 func newOfflineModuleProxy(t *testing.T, modulePath, version, packageName, packageSource string) *httptest.Server {
@@ -254,6 +300,39 @@ func newOfflineModuleProxy(t *testing.T, modulePath, version, packageName, packa
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	return server
+}
+
+func newFileModuleProxy(t *testing.T, modulePath, version string, files map[string]string) string {
+	t.Helper()
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	prefix := modulePath + "@" + version + "/"
+	goMod := []byte("module " + modulePath + "\n\ngo 1.21\n")
+	writeZipEntry(t, writer, prefix+"go.mod", goMod)
+	for name, content := range files {
+		writeZipEntry(t, writer, prefix+name, []byte(content))
+	}
+	require.NoError(t, writer.Close())
+
+	proxyDir := t.TempDir()
+	moduleDir := filepath.Join(proxyDir, filepath.FromSlash(modulePath))
+	versionDir := filepath.Join(moduleDir, "@v")
+	require.NoError(t, os.MkdirAll(versionDir, 0o755))
+	info := []byte(`{"Version":"` + version + `","Time":"2024-01-01T00:00:00Z"}`)
+	require.NoError(t, os.WriteFile(filepath.Join(versionDir, "list"), []byte(version+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".info"), info, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".mod"), goMod, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".zip"), archive.Bytes(), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(moduleDir, "@latest"), info, 0o600))
+	return fileProxyURL(proxyDir)
+}
+
+func fileProxyURL(path string) string {
+	slashPath := filepath.ToSlash(path)
+	if slashPath == "" || slashPath[0] != '/' {
+		slashPath = "/" + slashPath
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath}).String()
 }
 
 func writeZipEntry(t *testing.T, writer *zip.Writer, name string, content []byte) {

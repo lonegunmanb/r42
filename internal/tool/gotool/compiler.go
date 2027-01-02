@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -96,7 +95,7 @@ func (c *Compiler) Compile(ctx context.Context, source string, dependencies ...s
 		_ = c.removeAll(buildDirectory)
 		return nil, fmt.Errorf("writing inline Go wrapper: %w", err)
 	}
-	if err = declareDependencies(ctx, buildDirectory, declaredDependencies); err != nil {
+	if err = declareDependencies(ctx, buildDirectory, source, declaredDependencies); err != nil {
 		_ = c.removeAll(buildDirectory)
 		return nil, err
 	}
@@ -131,18 +130,16 @@ func moduleFile() string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-func declareDependencies(ctx context.Context, directory string, dependencies []string) error {
+func declareDependencies(ctx context.Context, directory, source string, dependencies []string) error {
+	imports, err := importedPackagePaths(source)
+	if err != nil {
+		return err
+	}
 	for _, dependency := range dependencies {
-		if strings.HasPrefix(dependency, "-") || strings.ContainsAny(dependency, " \t\r\n") {
-			return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
+		if err := validateDependencySelector(dependency); err != nil {
+			return err
 		}
-		if isPinnedModuleDependency(dependency) {
-			command := exec.CommandContext(ctx, "go", "mod", "edit", "-require="+dependency)
-			command.Dir = directory
-			command.Env = append(os.Environ(), "GO111MODULE=on", "GOWORK=off", "GOFLAGS=-mod=mod")
-			if output, err := command.CombinedOutput(); err != nil {
-				return fmt.Errorf("declaring Go module dependency %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
-			}
+		if !dependencyUsed(dependency, imports) {
 			continue
 		}
 		command := exec.CommandContext(ctx, "go", "get", dependency)
@@ -155,14 +152,31 @@ func declareDependencies(ctx context.Context, directory string, dependencies []s
 	return nil
 }
 
-var pinnedModuleVersionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+incompatible)?$`)
+func validateDependencySelector(dependency string) error {
+	if dependency == "" || strings.HasPrefix(dependency, "-") || strings.ContainsAny(dependency, " \t\r\n") {
+		return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
+	}
+	modulePath, version, hasVersion := strings.Cut(dependency, "@")
+	if modulePath == "" || (hasVersion && (version == "" || strings.Contains(version, "@"))) {
+		return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
+	}
+	return nil
+}
 
-func isPinnedModuleDependency(dependency string) bool {
-	modulePath, version, found := strings.Cut(dependency, "@")
-	if !found || modulePath == "" || strings.Contains(modulePath, "@") {
+func dependencyUsed(dependency string, imports []string) bool {
+	modulePath := dependency
+	if at := strings.LastIndexByte(modulePath, '@'); at >= 0 {
+		modulePath = modulePath[:at]
+	}
+	if modulePath == "" {
 		return false
 	}
-	return pinnedModuleVersionPattern.MatchString(version)
+	for _, importPath := range imports {
+		if importPath == modulePath || strings.HasPrefix(importPath, modulePath+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Compiler) Close() error {
