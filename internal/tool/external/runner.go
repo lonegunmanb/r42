@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -25,11 +26,13 @@ const (
 var errStreamLimit = errors.New("stream limit exceeded")
 
 type Config struct {
-	Program    []string
-	Workspace  string
-	WorkingDir string
-	Input      toolspec.Constraint
-	Output     toolspec.Constraint
+	Program      []string
+	Workspace    string
+	WorkingDir   string
+	Input        toolspec.Constraint
+	Output       toolspec.Constraint
+	Env          []string
+	StderrWriter io.Writer
 }
 
 type Result struct {
@@ -96,6 +99,9 @@ func (r *Runner) Run(ctx context.Context, config Config, input cty.Value) (Resul
 
 	command := exec.CommandContext(ctx, config.Program[0], config.Program[1:]...)
 	command.Dir = resolveWorkingDirectory(config.Workspace, config.WorkingDir)
+	if len(config.Env) > 0 {
+		command.Env = append(os.Environ(), config.Env...)
+	}
 	configureProcess(command)
 	command.Cancel = func() error {
 		return terminateProcessTree(command.Process)
@@ -105,7 +111,11 @@ func (r *Runner) Run(ctx context.Context, config Config, input cty.Value) (Resul
 	stdout := newLimitedBuffer(r.maxStreamBytes, func() { _ = command.Cancel() })
 	stderr := newLimitedBuffer(r.maxStreamBytes, func() { _ = command.Cancel() })
 	command.Stdout = stdout
-	command.Stderr = stderr
+	if config.StderrWriter != nil {
+		command.Stderr = io.MultiWriter(stderr, config.StderrWriter)
+	} else {
+		command.Stderr = stderr
+	}
 	runErr := command.Run()
 
 	if stdout.exceeded {
