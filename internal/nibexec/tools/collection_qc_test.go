@@ -38,6 +38,8 @@ func TestCollectionAndQCProjection_PhaseVisibility(t *testing.T) {
 	for _, want := range []string{
 		"r42_set_information_needs", "r42_read_information_needs", "r42_register_artifact",
 		"r42_save_artifact", "r42_collection_checkpoint", documentToolName,
+		"r42_list_artifacts", "r42_list_artifact_files", "r42_read_artifact", "r42_search_artifact",
+		"r42_search_artifacts", "r42_read_artifact_json_schema", "r42_query_artifact_json",
 	} {
 		assert.Contains(t, collectionNames, want)
 		assert.Contains(t, collectionHandlers, want)
@@ -174,6 +176,64 @@ func TestCollectionAndQCProjection_CollectionProtocol(t *testing.T) {
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, verdictOut.ResultType, verdictOut.TextResultForLLM)
 	assert.Contains(t, verdictOut.TextResultForLLM, `"verdict":"sufficient"`)
+}
+
+func TestCollectionAndQCProjection_CollectionRoundGateAndHook(t *testing.T) {
+	t.Parallel()
+
+	registry, cleanup := NewTaskToolRegistry(nil)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+	taskRegistry := registry.(*TaskToolRegistry)
+	workDir := t.TempDir()
+	plan := modulespec.ResearchPlan{Config: researchspec.Config{
+		CollectionBatchSize: 1,
+		Artifacts: []researchspec.Artifact{{
+			Name: "sources", Path: "sources", Type: researchspec.ArtifactTypeDirectory,
+		}},
+	}}
+	_, handlers, err := registry.ToolsForPhase(context.Background(), research.PhaseCollection, plan, workDir)
+	require.NoError(t, err)
+	hook := taskRegistry.CollectionPreToolUseHook(workDir)
+
+	readBeforePlan, err := hook(context.Background(), runtime.PreToolUseInput{
+		ToolName: "read_file", Category: runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	assert.True(t, readBeforePlan.Allow)
+
+	acquireBeforePlan, err := hook(context.Background(), runtime.PreToolUseInput{
+		ToolName: "web_fetch", Category: runtime.ToolCategoryExec,
+	})
+	require.NoError(t, err)
+	assert.False(t, acquireBeforePlan.Allow)
+
+	needs := map[string]any{"information_needs": []any{map[string]any{
+		"question":        "What changed?",
+		"stop_conditions": []any{map[string]any{"condition": "source confirms it"}},
+	}}}
+	setOut := callTool(t, handlers["r42_set_information_needs"], "r42_set_information_needs", needs)
+	require.Equal(t, runtime.HostToolResultSuccess, setOut.ResultType, setOut.TextResultForLLM)
+	saveOut := callTool(t, handlers["r42_save_artifact"], "r42_save_artifact", map[string]any{
+		"artifact_path": "sources/one.md", "content": "material", "source": "source-1",
+	})
+	require.Equal(t, runtime.HostToolResultSuccess, saveOut.ResultType, saveOut.TextResultForLLM)
+	checkpointOut := callTool(t, handlers["r42_collection_checkpoint"], "r42_collection_checkpoint", map[string]any{
+		"need_dispositions": []any{map[string]any{
+			"information_need_id": "NEED-001", "search_disposition": "continue",
+		}},
+	})
+	require.Equal(t, runtime.HostToolResultSuccess, checkpointOut.ResultType, checkpointOut.TextResultForLLM)
+
+	afterCheckpoint, err := hook(context.Background(), runtime.PreToolUseInput{
+		ToolName: "read_file", Category: runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	assert.False(t, afterCheckpoint.Allow)
+
+	for _, name := range []string{"r42_read_information_needs", "r42_list_artifacts"} {
+		out := callTool(t, handlers[name], name, map[string]any{})
+		assert.Equal(t, runtime.HostToolResultFailure, out.ResultType, name)
+	}
 }
 
 func TestCollectionAndQCProjection_Adversarial(t *testing.T) {

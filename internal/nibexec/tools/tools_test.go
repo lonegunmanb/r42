@@ -209,9 +209,17 @@ func TestHostToolAdapters_PhaseVisibilityMatrix(t *testing.T) {
 		exact    []string
 	}{
 		{phase: research.PhaseCollection, contains: []string{testGoToolID, testExtToolID, documentToolName}, absent: []string{researchspec.StarlarkToolName, "mcp_server"}},
-		{phase: research.PhaseCollectionQC, absent: []string{testGoToolID, testExtToolID, documentToolName, researchspec.StarlarkToolName, "mcp_server"}, exact: []string{}},
+		{phase: research.PhaseCollectionQC, absent: []string{testGoToolID, testExtToolID, documentToolName, researchspec.StarlarkToolName, "mcp_server"}, exact: []string{
+			"r42_collection_qc_verdict", "r42_list_artifact_files", "r42_list_artifacts", "r42_qc_expand_quote",
+			"r42_query_artifact_json", "r42_read_artifact", "r42_read_artifact_json_schema",
+			"r42_read_information_needs", "r42_search_artifact", "r42_search_artifacts",
+		}},
 		{phase: research.PhaseResearch, contains: []string{researchspec.StarlarkToolName, documentToolName, testGoToolID}, absent: []string{testExtToolID, "mcp_server"}},
-		{phase: research.PhaseFinalQC, absent: []string{testGoToolID, testExtToolID, documentToolName, "mcp_server"}, exact: []string{researchspec.StarlarkToolName}},
+		{phase: research.PhaseFinalQC, absent: []string{testGoToolID, testExtToolID, documentToolName, "mcp_server"}, exact: []string{
+			"r42_list_artifact_files", "r42_list_artifacts", "r42_qc_expand_quote", "r42_query_artifact_json",
+			"r42_read_artifact", "r42_read_artifact_json_schema", "r42_search_artifact",
+			"r42_search_artifacts", researchspec.StarlarkToolName,
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.phase, func(t *testing.T) {
@@ -601,6 +609,14 @@ func Invoke(_ context.Context, input Input) (ToolResponse[Output], error) {
 	handler := handlers[toolID]
 	require.NotNil(t, handler)
 
+	frozen, err := handlers["r42_set_information_needs"](context.Background(), runtime.ToolInvocation{
+		ToolName:      "r42_set_information_needs",
+		ArgumentsJSON: []byte(`{"information_needs":[{"question":"does it work?","stop_conditions":[{"condition":"source confirms it"}]}]}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, runtime.HostToolResultSuccess, frozen.ResultType, frozen.TextResultForLLM)
+	require.Contains(t, frozen.TextResultForLLM, `"accepted":true`)
+
 	invalid, err := handler(context.Background(), runtime.ToolInvocation{
 		ToolName: toolID, ArgumentsJSON: []byte(`{"query":[]}`),
 	})
@@ -659,10 +675,15 @@ func TestTaskToolRegistry_IgnoresUnadvertisedProviderHandlers(t *testing.T) {
 		context.Background(), research.PhaseCollectionQC, modulespec.ResearchPlan{}, t.TempDir(),
 	)
 	require.NoError(t, err)
-	require.Len(t, specs, 1)
-	assert.Equal(t, "advertised", specs[0].Name)
+	names := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		names = append(names, spec.Name)
+	}
+	assert.Contains(t, names, "advertised")
+	assert.NotContains(t, names, "hidden")
 	assert.Contains(t, handlers, "advertised")
 	assert.NotContains(t, handlers, "hidden")
+	assert.Len(t, handlers, len(specs))
 }
 
 func TestHostToolAdapters_Adversarial(t *testing.T) {

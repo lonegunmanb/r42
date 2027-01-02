@@ -85,7 +85,7 @@ func (p *protocolProvider) ensureCollectionContext(workspace string, plan module
 		batch = researchspec.DefaultCollectionBatchSize
 	}
 	p.mu.Lock()
-	if p.collection != nil && p.collectionWorkspace == workspace && p.collectionBatch == batch {
+	if p.collection != nil && p.collectionWorkspace == workspace {
 		ctx := p.collection
 		p.mu.Unlock()
 		p.addCollectionTargets(ctx, workspace, plan)
@@ -205,7 +205,22 @@ func (p *protocolProvider) ToolsForPhase(
 	case research.PhaseCollection:
 		p.syncPlanArtifacts(workDir, plan)
 		collectionContext := p.ensureCollectionContext(workDir, plan)
-		return p.collectionProtocolToolSet(collectionContext)
+		specs, handlers, err := p.collectionProtocolToolSet(collectionContext)
+		if err != nil {
+			return nil, nil, err
+		}
+		projectionSpecs, projectionHandlers, err := p.projectionToolSet()
+		if err != nil {
+			return nil, nil, err
+		}
+		for name, handler := range handlers {
+			handlers[name] = wrapCollectionRoundGate(collectionContext, handler)
+		}
+		for _, spec := range projectionSpecs {
+			specs = append(specs, spec)
+			handlers[spec.Name] = wrapCollectionRoundGate(collectionContext, projectionHandlers[spec.Name])
+		}
+		return specs, handlers, nil
 	case research.PhaseCollectionQC:
 		p.syncPlanArtifacts(workDir, plan)
 		p.syncAuthorizedFromRegistry(workDir)
@@ -382,6 +397,9 @@ type saveArtifactOutput struct {
 func (p *protocolProvider) saveCollectionArtifact(collectionContext *collection.Context, args saveArtifactArgs) runtime.ToolOutput {
 	if collectionContext == nil {
 		return encodeToolRejection[saveArtifactOutput]("context_validation", "collection context is required")
+	}
+	if err := collectionContext.BeginWorkflow(); err != nil {
+		return encodeToolRejection[saveArtifactOutput]("context_validation", err.Error())
 	}
 	release, err := collectionContext.BeginCollectionToolCall()
 	if err != nil {
@@ -624,7 +642,6 @@ func collectionDenial(code string, cause error) runtime.ToolOutput {
 func PreToolUseHook(collectionContext *collection.Context) runtime.PreToolUseHook {
 	return func(ctx context.Context, input runtime.PreToolUseInput) (runtime.PreToolUseOutput, error) {
 		_ = ctx
-		_ = input
 		if collectionContext == nil {
 			return runtime.PreToolUseOutput{DenyReason: "collection context is required"}, nil
 		}
@@ -633,6 +650,9 @@ func PreToolUseHook(collectionContext *collection.Context) runtime.PreToolUseHoo
 		}
 		if err := collectionContext.CollectionRoundGate(); err != nil {
 			return runtime.PreToolUseOutput{DenyReason: err.Error()}, nil
+		}
+		if input.Category == runtime.ToolCategoryRead || input.Category == runtime.ToolCategoryMeta {
+			return runtime.PreToolUseOutput{Allow: true}, nil
 		}
 		if err := collectionContext.CollectionToolGate(); err != nil {
 			return runtime.PreToolUseOutput{DenyReason: err.Error()}, nil
@@ -646,5 +666,20 @@ func PreToolUseHook(collectionContext *collection.Context) runtime.PreToolUseHoo
 			return runtime.PreToolUseOutput{DenyReason: err.Error()}, nil
 		}
 		return runtime.PreToolUseOutput{Allow: true}, nil
+	}
+}
+
+func wrapCollectionRoundGate(collectionContext *collection.Context, handler runtime.ToolHandler) runtime.ToolHandler {
+	if handler == nil {
+		return nil
+	}
+	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if collectionContext == nil {
+			return collectionDenial("context_validation", errors.New("collection context is required")), nil
+		}
+		if err := collectionContext.CollectionRoundGate(); err != nil {
+			return collectionDenial("collection_round_complete", err), nil
+		}
+		return handler(ctx, call)
 	}
 }
