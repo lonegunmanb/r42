@@ -53,12 +53,16 @@ func (e *EventEmitter) Send(event *nibexecutorv1.ExecuteEvent) error {
 	if event == nil {
 		return nil
 	}
-	if event.GetOutcome() != nil && e.stopHeartbeat != nil {
+	isOutcome := event.GetOutcome() != nil
+	if isOutcome && e.stopHeartbeat != nil {
 		e.stopHeartbeat()
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if event.GetOutcome() != nil {
+	if e.terminalSent {
+		return nil
+	}
+	if isOutcome {
 		e.terminalSent = true
 	}
 	return e.stream.Send(event)
@@ -232,6 +236,9 @@ func (s *Server) Execute(req *nibexecutorv1.ExecuteRequest, stream grpc.ServerSt
 	if emitter.hasOutcome() {
 		return nil
 	}
+	if err := execCtx.Err(); err != nil {
+		return executeError(err)
+	}
 	return emitter.Outcome(&nibexecutorv1.Outcome{
 		Status:             string(model.TaskStatusSucceeded),
 		OutcomeDigest:      string(model.TaskStatusSucceeded),
@@ -261,11 +268,11 @@ func (s *Server) removeActive(taskID string, execution *activeExecution) {
 func (s *Server) findActive(taskID, leaseID string) *activeExecution {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	execution := s.active[taskID]
-	if execution == nil {
+	if taskID == "" || leaseID == "" {
 		return nil
 	}
-	if leaseID != "" && execution.leaseID != leaseID {
+	execution := s.active[taskID]
+	if execution == nil || execution.leaseID != leaseID {
 		return nil
 	}
 	return execution

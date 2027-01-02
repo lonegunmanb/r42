@@ -23,7 +23,10 @@ import (
 	"google.golang.org/grpc"
 )
 
-const gracefulStopTimeout = 3 * time.Second
+const (
+	gracefulStopTimeout    = 3 * time.Second
+	staleSocketDialTimeout = 200 * time.Millisecond
+)
 
 // Run parses the nib-executor flags, validates the listen endpoint, and serves
 // the ExecutorPlugin gRPC service until ctx is canceled.
@@ -70,25 +73,29 @@ func parseEndpoint(endpoint string) (string, string, error) {
 		if err != nil {
 			return "", "", fmt.Errorf("nib-executor: invalid tcp endpoint %q: %w", endpoint, err)
 		}
-		if !isLoopbackHost(host) {
-			return "", "", fmt.Errorf("nib-executor: tcp endpoint %q must bind a loopback address", endpoint)
-		}
 		portNumber, err := strconv.Atoi(port)
 		if err != nil || portNumber < 0 || portNumber > 65535 {
 			return "", "", fmt.Errorf("nib-executor: invalid tcp port in %q", endpoint)
 		}
-		return "tcp", address, nil
+		loopback, err := numericLoopbackHost(host)
+		if err != nil {
+			return "", "", fmt.Errorf("nib-executor: tcp endpoint %q must bind a loopback address", endpoint)
+		}
+		return "tcp", net.JoinHostPort(loopback, port), nil
 	default:
 		return "", "", fmt.Errorf("nib-executor: unsupported endpoint scheme %q", scheme)
 	}
 }
 
-func isLoopbackHost(host string) bool {
+func numericLoopbackHost(host string) (string, error) {
 	if strings.EqualFold(host, "localhost") {
-		return true
+		return "127.0.0.1", nil
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || !ip.IsLoopback() {
+		return "", fmt.Errorf("host %q is not a loopback address", host)
+	}
+	return ip.String(), nil
 }
 
 func listenEndpoint(_ context.Context, endpoint string) (net.Listener, func(), error) {
@@ -111,36 +118,95 @@ func listenEndpoint(_ context.Context, endpoint string) (net.Listener, func(), e
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("nib-executor: create socket directory %s: %w", dir, err)
 	}
-	if info, statErr := os.Lstat(address); statErr == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return nil, nil, fmt.Errorf("nib-executor: refusing to remove non-socket path %s", address)
-		}
-		if err := os.Remove(address); err != nil {
-			return nil, nil, fmt.Errorf("nib-executor: remove stale socket %s: %w", address, err)
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, nil, fmt.Errorf("nib-executor: inspect socket path %s: %w", address, statErr)
+	if err := checkPrivateSocketDir(dir); err != nil {
+		return nil, nil, err
+	}
+	if err := removeStaleSocket(address); err != nil {
+		return nil, nil, err
 	}
 	listener, err := net.Listen("unix", address)
 	if err != nil {
 		return nil, nil, fmt.Errorf("nib-executor: listen %s: %w", endpoint, err)
 	}
-	if err := os.Chmod(address, 0o600); err != nil {
+	unixListener, ok := listener.(*net.UnixListener)
+	if !ok {
 		_ = listener.Close()
-		_ = os.Remove(address)
+		return nil, nil, fmt.Errorf("nib-executor: listen %s: unexpected listener type %T", endpoint, listener)
+	}
+	unixListener.SetUnlinkOnClose(false)
+	socketInfo, err := os.Lstat(address)
+	if err != nil || socketInfo.Mode()&os.ModeSocket == 0 {
+		_ = unixListener.Close()
+		if err != nil {
+			return nil, nil, fmt.Errorf("nib-executor: inspect socket %s: %w", address, err)
+		}
+		return nil, nil, fmt.Errorf("nib-executor: unexpected non-socket path %s after listen", address)
+	}
+	if err := os.Chmod(address, 0o600); err != nil {
+		_ = unixListener.Close()
+		removeOwnedSocket(address, socketInfo)
 		return nil, nil, fmt.Errorf("nib-executor: chmod socket %s: %w", address, err)
 	}
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
-			_ = listener.Close()
-			_ = os.Remove(address)
+			_ = unixListener.Close()
+			removeOwnedSocket(address, socketInfo)
 		})
 	}
-	return listener, cleanup, nil
+	return unixListener, cleanup, nil
 }
 
-func newGRPCServer(plugin *Server) *grpc.Server {
+func removeStaleSocket(address string) error {
+	info, err := os.Lstat(address)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("nib-executor: inspect socket path %s: %w", address, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("nib-executor: refusing to remove non-socket path %s", address)
+	}
+	conn, dialErr := net.DialTimeout("unix", address, staleSocketDialTimeout)
+	if dialErr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("nib-executor: unix endpoint %s is already in use", address)
+	}
+	if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, syscall.ENOENT) {
+		return fmt.Errorf("nib-executor: cannot confirm socket %s is stale: %w", address, dialErr)
+	}
+	current, err := os.Lstat(address)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("nib-executor: inspect socket path %s: %w", address, err)
+	}
+	if current.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("nib-executor: refusing to remove non-socket path %s", address)
+	}
+	if !os.SameFile(info, current) {
+		return fmt.Errorf("nib-executor: socket %s changed while checking staleness", address)
+	}
+	if err := os.Remove(address); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("nib-executor: remove stale socket %s: %w", address, err)
+	}
+	return nil
+}
+
+func removeOwnedSocket(address string, owned os.FileInfo) {
+	current, err := os.Lstat(address)
+	if err != nil {
+		return
+	}
+	if current.Mode()&os.ModeSocket == 0 || !os.SameFile(owned, current) {
+		return
+	}
+	_ = os.Remove(address)
+}
+
+func newGRPCServer(plugin nibexecutorv1.ExecutorPluginServer) *grpc.Server {
 	server := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(
 			grpcutf8.UnaryServerInterceptor(),
@@ -178,7 +244,6 @@ func serveGRPC(ctx context.Context, server *grpc.Server, listener net.Listener) 
 		case <-graceful:
 		case <-timer.C:
 			server.Stop()
-			<-graceful
 		}
 		err := <-serveErr
 		if err == nil || errors.Is(err, grpc.ErrServerStopped) {

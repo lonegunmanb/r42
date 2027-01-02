@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -36,6 +37,9 @@ func restoreInterruptHandling(ctx context.Context, stop context.CancelFunc) {
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, runtime cli.Runtime) int {
 	if len(args) >= 1 && args[0] == "nib-executor" {
 		if err := nibexec.Run(ctx, args[1:], stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return cli.ExitSuccess
+			}
 			writeError(stderr, err)
 			return cli.ExitFailure
 		}

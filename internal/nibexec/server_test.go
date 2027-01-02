@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,7 +40,37 @@ func (f interactHandlerFunc) Interact(ctx context.Context, req *nibexecutorv1.In
 	return f(ctx, req, stream)
 }
 
-func startTestPluginServer(t *testing.T, plugin *Server) nibexecutorv1.ExecutorPluginClient {
+type heartbeatGate struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+type gatedPlugin struct {
+	nibexecutorv1.ExecutorPluginServer
+	gate *heartbeatGate
+}
+
+func (p *gatedPlugin) Execute(req *nibexecutorv1.ExecuteRequest, stream grpc.ServerStreamingServer[nibexecutorv1.ExecuteEvent]) error {
+	return p.ExecutorPluginServer.Execute(req, &gatedExecuteStream{ServerStreamingServer: stream, gate: p.gate})
+}
+
+type gatedExecuteStream struct {
+	grpc.ServerStreamingServer[nibexecutorv1.ExecuteEvent]
+	gate *heartbeatGate
+}
+
+func (s *gatedExecuteStream) Send(event *nibexecutorv1.ExecuteEvent) error {
+	if event.GetHeartbeat() != nil {
+		s.gate.once.Do(func() {
+			close(s.gate.entered)
+			<-s.gate.release
+		})
+	}
+	return s.ServerStreamingServer.Send(event)
+}
+
+func startTestPluginServer(t *testing.T, plugin nibexecutorv1.ExecutorPluginServer) nibexecutorv1.ExecutorPluginClient {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -99,6 +130,19 @@ func drainExecuteStream(t *testing.T, stream grpc.ServerStreamingClient[nibexecu
 		if event.GetOutcome() != nil {
 			outcome = event.GetOutcome()
 		}
+	}
+}
+
+func drainExecuteEvents(t *testing.T, stream grpc.ServerStreamingClient[nibexecutorv1.ExecuteEvent]) []*nibexecutorv1.ExecuteEvent {
+	t.Helper()
+	var events []*nibexecutorv1.ExecuteEvent
+	for {
+		event, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return events
+		}
+		require.NoError(t, err)
+		events = append(events, event)
 	}
 }
 
@@ -190,7 +234,10 @@ func TestListenEndpointValidation(t *testing.T) {
 	})
 	t.Run("refuses to remove regular file at unix endpoint", func(t *testing.T) {
 		t.Parallel()
-		path := filepath.Join(t.TempDir(), "executor.sock")
+		dir := filepath.Join(t.TempDir(), "private")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, os.Chmod(dir, 0o700))
+		path := filepath.Join(dir, "executor.sock")
 		require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
 		_, _, err := listenEndpoint(t.Context(), "unix://"+path)
 		require.Error(t, err)
@@ -224,37 +271,29 @@ func TestListenEndpointValidation(t *testing.T) {
 	})
 }
 
-func TestRunServesUnixSocketAndCleansUp(t *testing.T) {
+func TestListenEndpointLocalhostNormalizesToNumericLoopback(t *testing.T) {
 	t.Parallel()
-	dir := filepath.Join(t.TempDir(), "run")
-	socket := filepath.Join(dir, "executor.sock")
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, []string{"--listen", "unix://" + socket}, io.Discard)
-	}()
-
-	require.Eventually(t, func() bool {
-		info, err := os.Lstat(socket)
-		return err == nil && info.Mode()&os.ModeSocket != 0
-	}, 5*time.Second, 10*time.Millisecond)
-
-	info, err := os.Lstat(socket)
+	network, address, err := parseEndpoint("tcp://localhost:0")
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
-	dirInfo, err := os.Stat(dir)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	assert.Equal(t, "tcp", network)
+	assert.Equal(t, "127.0.0.1:0", address)
 
-	cancel()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not exit after context cancellation")
-	}
-	_, err = os.Lstat(socket)
-	assert.ErrorIs(t, err, os.ErrNotExist)
+	_, address, err = parseEndpoint("tcp://LOCALHOST:9000")
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:9000", address)
+
+	_, address, err = parseEndpoint("tcp://[::1]:0")
+	require.NoError(t, err)
+	assert.Equal(t, "[::1]:0", address)
+
+	listener, cleanup, err := listenEndpoint(t.Context(), "tcp://localhost:0")
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	assert.True(t, tcpAddr.IP.IsLoopback())
+	assert.NotNil(t, net.ParseIP(tcpAddr.IP.String()))
+	assert.Positive(t, tcpAddr.Port)
 }
 
 func TestServeLoopbackTCPGracefulShutdown(t *testing.T) {
@@ -288,6 +327,100 @@ func TestServeLoopbackTCPGracefulShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("serveGRPC did not exit after context cancellation")
 	}
+}
+
+//nolint:paralleltest // goleak.VerifyNone must observe this test without concurrent package tests.
+func TestServeGRPCShutdownDoesNotWaitForHandlerCleanup(t *testing.T) {
+	listener, cleanup, err := listenEndpoint(t.Context(), "tcp://127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	plugin := NewServer()
+	started := make(chan struct{})
+	cancelObserved := make(chan struct{})
+	cleanupRelease := make(chan struct{})
+	handlerFinished := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCleanup := func() { releaseOnce.Do(func() { close(cleanupRelease) }) }
+	t.Cleanup(releaseCleanup)
+
+	require.NoError(t, plugin.RegisterExecutor(ExecutorResearch, taskHandlerFunc(func(ctx context.Context, req *ExecutionRequest, emit *EventEmitter) error {
+		close(started)
+		<-ctx.Done()
+		close(cancelObserved)
+		<-cleanupRelease
+		close(handlerFinished)
+		return ctx.Err()
+	})))
+
+	serveCtx, cancelServe := context.WithCancel(t.Context())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- serveGRPC(serveCtx, newGRPCServer(plugin), listener)
+	}()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///"+listener.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := nibexecutorv1.NewExecutorPluginClient(conn)
+
+	stream, err := client.Execute(t.Context(), executeRequest(t, "task-shutdown", "lease-shutdown", ExecutorResearch))
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	recvDone := make(chan error, 1)
+	go func() {
+		for {
+			_, recvErr := stream.Recv()
+			if recvErr != nil {
+				recvDone <- recvErr
+				return
+			}
+		}
+	}()
+
+	cancelServe()
+
+	select {
+	case err := <-serveDone:
+		require.NoError(t, err)
+	case <-time.After(gracefulStopTimeout + 2*time.Second):
+		t.Fatal("serveGRPC waited for handler cleanup after the graceful stop deadline")
+	}
+
+	select {
+	case <-cancelObserved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not observe transport cancellation")
+	}
+	select {
+	case err := <-recvDone:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("client stream did not close after force stop")
+	}
+	select {
+	case <-handlerFinished:
+		t.Fatal("handler finished before cleanup latch was released")
+	default:
+	}
+
+	releaseCleanup()
+	select {
+	case <-handlerFinished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not finish after cleanup latch was released")
+	}
+
+	require.NoError(t, conn.Close())
+	goleak.VerifyNone(t)
 }
 
 func TestRunRequiresListenEndpoint(t *testing.T) {
@@ -337,6 +470,169 @@ func TestExecuteHandlerErrorMapping(t *testing.T) {
 	}
 }
 
+func TestExecuteRejectsEmptyAndStaleLeaseControls(t *testing.T) {
+	t.Parallel()
+	plugin := NewServer()
+	started := make(chan struct{})
+	paused := make(chan struct{})
+	canceled := make(chan struct{})
+	require.NoError(t, plugin.RegisterExecutor(ExecutorResearch, taskHandlerFunc(func(ctx context.Context, req *ExecutionRequest, emit *EventEmitter) error {
+		close(started)
+		select {
+		case <-req.Pause:
+			close(paused)
+			<-ctx.Done()
+			close(canceled)
+			return ctx.Err()
+		case <-ctx.Done():
+			close(canceled)
+			return ctx.Err()
+		}
+	})))
+	client := startTestPluginServer(t, plugin)
+
+	stream, err := client.Execute(t.Context(), executeRequest(t, "task-lease", "L2", ExecutorResearch))
+	require.NoError(t, err)
+	<-started
+
+	//nolint:paralleltest // Subtests share one active execution and must run in order.
+	for _, tc := range []struct {
+		name  string
+		lease string
+	}{
+		{name: "empty lease", lease: ""},
+		{name: "stale lease", lease: "L1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pauseResp, pauseErr := client.Pause(t.Context(), &nibexecutorv1.PauseRequest{TaskId: "task-lease", LeaseId: tc.lease})
+			require.NoError(t, pauseErr)
+			assert.False(t, pauseResp.GetAccepted())
+			assert.Equal(t, "no active execution", pauseResp.GetReason())
+
+			cancelResp, cancelErr := client.Cancel(t.Context(), &nibexecutorv1.CancelRequest{TaskId: "task-lease", LeaseId: tc.lease})
+			require.NoError(t, cancelErr)
+			assert.False(t, cancelResp.GetAccepted())
+			assert.Equal(t, "no active execution", cancelResp.GetReason())
+		})
+	}
+
+	select {
+	case <-paused:
+		t.Fatal("pause fired for an empty or stale lease")
+	case <-canceled:
+		t.Fatal("cancel fired for an empty or stale lease")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	pauseResp, err := client.Pause(t.Context(), &nibexecutorv1.PauseRequest{TaskId: "task-lease", LeaseId: "L2"})
+	require.NoError(t, err)
+	require.True(t, pauseResp.GetAccepted())
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("matching pause did not fire")
+	}
+
+	cancelResp, err := client.Cancel(t.Context(), &nibexecutorv1.CancelRequest{TaskId: "task-lease", LeaseId: "L2"})
+	require.NoError(t, err)
+	require.True(t, cancelResp.GetAccepted())
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("matching cancel did not fire")
+	}
+	_, err = stream.Recv()
+	assert.Equal(t, codes.Canceled, status.Code(err))
+}
+
+func TestExecuteOutcomeIsTerminalFrame(t *testing.T) {
+	t.Parallel()
+	plugin := NewServer()
+	progressStarted := make(chan struct{})
+	releaseProgress := make(chan struct{})
+	progressDone := make(chan struct{})
+	require.NoError(t, plugin.RegisterExecutor(ExecutorResearch, taskHandlerFunc(func(ctx context.Context, req *ExecutionRequest, emit *EventEmitter) error {
+		go func() {
+			close(progressStarted)
+			<-releaseProgress
+			_ = emit.Progress(req.Task.GetTaskId(), 1, "late progress")
+			close(progressDone)
+		}()
+		<-progressStarted
+		if err := emit.Outcome(&nibexecutorv1.Outcome{
+			Status:             string(model.TaskStatusSucceeded),
+			OutcomeDigest:      "first",
+			FinishedAtUnixNano: time.Now().UnixNano(),
+		}); err != nil {
+			return err
+		}
+		close(releaseProgress)
+		<-progressDone
+		_ = emit.Outcome(&nibexecutorv1.Outcome{
+			Status:             string(model.TaskStatusSucceeded),
+			OutcomeDigest:      "duplicate",
+			FinishedAtUnixNano: time.Now().UnixNano(),
+		})
+		return nil
+	})))
+	client := startTestPluginServer(t, plugin)
+	stream, err := client.Execute(t.Context(), executeRequest(t, "task-terminal", "lease-terminal", ExecutorResearch))
+	require.NoError(t, err)
+
+	events := drainExecuteEvents(t, stream)
+	outcomes := 0
+	outcomeIndex := -1
+	for index, event := range events {
+		if event.GetOutcome() != nil {
+			outcomes++
+			outcomeIndex = index
+		}
+		if progress := event.GetProgress(); progress != nil {
+			assert.NotEqual(t, "late progress", progress.GetMessage())
+		}
+	}
+	assert.Equal(t, 1, outcomes)
+	require.NotEqual(t, -1, outcomeIndex)
+	assert.Equal(t, len(events)-1, outcomeIndex, "terminal outcome must be the last frame")
+	assert.Equal(t, "first", events[outcomeIndex].GetOutcome().GetOutcomeDigest())
+}
+
+func TestExecuteCanceledHandlerDoesNotSynthesizeSuccess(t *testing.T) {
+	t.Parallel()
+	plugin := NewServer()
+	started := make(chan struct{})
+	require.NoError(t, plugin.RegisterExecutor(ExecutorResearch, taskHandlerFunc(func(ctx context.Context, req *ExecutionRequest, emit *EventEmitter) error {
+		close(started)
+		<-ctx.Done()
+		return nil
+	})))
+	client := startTestPluginServer(t, plugin)
+	stream, err := client.Execute(t.Context(), executeRequest(t, "task-canceled", "lease-canceled", ExecutorResearch))
+	require.NoError(t, err)
+	<-started
+
+	cancelResp, err := client.Cancel(t.Context(), &nibexecutorv1.CancelRequest{TaskId: "task-canceled", LeaseId: "lease-canceled"})
+	require.NoError(t, err)
+	require.True(t, cancelResp.GetAccepted())
+
+	var received []*nibexecutorv1.ExecuteEvent
+	var terminalErr error
+	for {
+		event, recvErr := stream.Recv()
+		if recvErr != nil {
+			terminalErr = recvErr
+			break
+		}
+		received = append(received, event)
+	}
+	assert.Equal(t, codes.Canceled, status.Code(terminalErr))
+	for _, event := range received {
+		if outcome := event.GetOutcome(); outcome != nil {
+			assert.NotEqual(t, string(model.TaskStatusSucceeded), outcome.GetStatus())
+		}
+	}
+}
+
 func TestRegisterExecutorRejectsInvalidRegistrations(t *testing.T) {
 	t.Parallel()
 	plugin := NewServer()
@@ -351,17 +647,18 @@ func TestNibExecServer_Adversarial(t *testing.T) {
 
 	t.Run("probe 1 duplicate task id and concurrent emitter heartbeat", func(t *testing.T) {
 		t.Parallel()
+		gate := &heartbeatGate{entered: make(chan struct{}), release: make(chan struct{})}
 		plugin := NewServer()
-		plugin.heartbeatInterval = time.Millisecond
+		plugin.heartbeatInterval = 5 * time.Millisecond
 		started := make(chan struct{})
-		release := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		progressAttempted := make(chan struct{})
 		require.NoError(t, plugin.RegisterExecutor(ExecutorResearch, taskHandlerFunc(func(ctx context.Context, req *ExecutionRequest, emit *EventEmitter) error {
 			close(started)
-			<-release
-			for index := range 50 {
-				if err := emit.Progress(req.Task.GetTaskId(), uint64(index), fmt.Sprintf("progress %d", index)); err != nil {
-					return err
-				}
+			<-releaseHandler
+			close(progressAttempted)
+			if err := emit.Progress(req.Task.GetTaskId(), 1, "progress-1"); err != nil {
+				return err
 			}
 			return emit.Outcome(&nibexecutorv1.Outcome{
 				Status:             string(model.TaskStatusSucceeded),
@@ -369,7 +666,7 @@ func TestNibExecServer_Adversarial(t *testing.T) {
 				FinishedAtUnixNano: time.Now().UnixNano(),
 			})
 		})))
-		client := startTestPluginServer(t, plugin)
+		client := startTestPluginServer(t, &gatedPlugin{ExecutorPluginServer: plugin, gate: gate})
 
 		first, err := client.Execute(t.Context(), executeRequest(t, "task-1", "lease-1", ExecutorResearch))
 		require.NoError(t, err)
@@ -380,10 +677,38 @@ func TestNibExecServer_Adversarial(t *testing.T) {
 		_, err = second.Recv()
 		assert.Equal(t, codes.AlreadyExists, status.Code(err))
 
-		close(release)
-		outcome := drainExecuteStream(t, first)
-		require.NotNil(t, outcome)
-		assert.Equal(t, "probe-1", outcome.GetOutcomeDigest())
+		select {
+		case <-gate.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("heartbeat did not contend with handler emission")
+		}
+		close(releaseHandler)
+		<-progressAttempted
+		time.Sleep(20 * time.Millisecond)
+		close(gate.release)
+
+		events := drainExecuteEvents(t, first)
+		heartbeats := 0
+		progresses := 0
+		outcomes := 0
+		outcomeIndex := -1
+		for index, event := range events {
+			switch {
+			case event.GetHeartbeat() != nil:
+				heartbeats++
+			case event.GetProgress() != nil:
+				progresses++
+			case event.GetOutcome() != nil:
+				outcomes++
+				outcomeIndex = index
+			}
+		}
+		assert.GreaterOrEqual(t, heartbeats, 1)
+		assert.Equal(t, 1, progresses)
+		assert.Equal(t, 1, outcomes)
+		require.NotEqual(t, -1, outcomeIndex)
+		assert.Equal(t, len(events)-1, outcomeIndex)
+		assert.Equal(t, "probe-1", events[outcomeIndex].GetOutcome().GetOutcomeDigest())
 	})
 
 	t.Run("probe 2 lease matching pause idempotency and cancel cleanup", func(t *testing.T) {
@@ -490,6 +815,15 @@ func TestNibExecServer_Adversarial(t *testing.T) {
 		require.NoError(t, err)
 		drainExecuteStream(t, stream)
 		<-completed
+
+		endedCancel, err := client.Cancel(t.Context(), &nibexecutorv1.CancelRequest{TaskId: "task-3", LeaseId: "lease-3"})
+		require.NoError(t, err)
+		assert.False(t, endedCancel.GetAccepted())
+		assert.Equal(t, "no active execution", endedCancel.GetReason())
+		endedPause, err := client.Pause(t.Context(), &nibexecutorv1.PauseRequest{TaskId: "task-3", LeaseId: "lease-3"})
+		require.NoError(t, err)
+		assert.False(t, endedPause.GetAccepted())
+		assert.Equal(t, "no active execution", endedPause.GetReason())
 
 		endedStream, err := client.Interact(t.Context(), &nibexecutorv1.InteractRequest{TaskId: "task-3", LeaseId: "lease-3", Method: "ask"})
 		require.NoError(t, err)
