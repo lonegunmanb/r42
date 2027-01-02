@@ -91,15 +91,15 @@ func TestRedactingToolHandler_PreservesContextErrorsWithoutLeakingSecret(t *test
 	const secret = "sk-context-secret-019a"
 	redactor := redact.NewStrict([]string{secret})
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
-		cause := cause
 		handler := RedactingToolHandler(func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 			return runtime.ToolOutput{}, fmt.Errorf("secret=%s: %w", secret, cause)
 		}, redactor)
 		_, err := handler(context.Background(), runtime.ToolInvocation{})
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), secret)
-		assert.True(t, errors.Is(err, cause), "expected errors.Is(err, %v) to be true", cause)
-		assert.Nil(t, errors.Unwrap(err), "redacted errors must not expose the raw cause")
+		assert.NotContains(t, fmt.Sprintf("%#v", err), secret)
+		require.ErrorIs(t, err, cause)
+		assert.NoError(t, errors.Unwrap(err), "redacted errors must not expose the raw cause")
 	}
 }
 
@@ -112,7 +112,7 @@ func TestRedactingStreamWriter_SplitsSecretAcross8KiBBoundary(t *testing.T) {
 	writer := NewRedactingStreamWriter(&dst, redactor)
 
 	prefix := strings.Repeat("é", 4086) // 8172 bytes, valid UTF-8
-	require.Equal(t, 8172, len(prefix))
+	require.Len(t, prefix, 8172)
 	payload := prefix + secret + strings.Repeat("tail-é", 4)
 	require.Equal(t, 8172, strings.Index(payload, secret))
 
@@ -130,6 +130,7 @@ func TestRedactingStreamWriter_SplitsSecretAcross8KiBBoundary(t *testing.T) {
 	assert.True(t, utf8.ValidString(out))
 }
 
+//nolint:paralleltest // goleak.VerifyNone must observe this test without concurrent package tests.
 func TestRedactingStreamWriter_ConcurrentWrites(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -139,13 +140,11 @@ func TestRedactingStreamWriter_ConcurrentWrites(t *testing.T) {
 	writer := NewRedactingStreamWriter(&dst, redactor)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 16 {
+		wg.Go(func() {
 			_, writeErr := io.WriteString(writer, "prefix "+secret+" suffix\n")
 			assert.NoError(t, writeErr)
-		}()
+		})
 	}
 	wg.Wait()
 	require.NoError(t, writer.Close())
@@ -153,6 +152,7 @@ func TestRedactingStreamWriter_ConcurrentWrites(t *testing.T) {
 	assert.Equal(t, 16, strings.Count(dst.String(), redact.Placeholder))
 }
 
+//nolint:paralleltest // goleak.VerifyNone must observe this test without concurrent package tests.
 func TestToolCallQuota_ConcurrentReserve(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -160,16 +160,14 @@ func TestToolCallQuota_ConcurrentReserve(t *testing.T) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	granted := 0
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 32 {
+		wg.Go(func() {
 			if reserveErr := quota.reserve("r42_starlark"); reserveErr == nil {
 				mu.Lock()
 				granted++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	assert.Equal(t, 5, granted)
@@ -214,7 +212,6 @@ func TestHostToolAdapters_PhaseVisibilityMatrix(t *testing.T) {
 		{phase: research.PhaseFinalQC, absent: []string{testGoToolID, testExtToolID, documentToolName, "mcp_server"}, exact: []string{researchspec.StarlarkToolName}},
 	}
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.phase, func(t *testing.T) {
 			t.Parallel()
 			specs, handlers, err := registry.ToolsForPhase(context.Background(), tc.phase, plan, workDir)
@@ -285,7 +282,6 @@ func TestReadDocumentAdapter_RejectsForbiddenFieldsBeforeInvoke(t *testing.T) {
 	t.Parallel()
 
 	for _, field := range []string{"output", "use_docintel", "endpoint", "use_cu", "cu_endpoint", "cu_analyzer", "cu_file_types"} {
-		field := field
 		t.Run(field, func(t *testing.T) {
 			t.Parallel()
 			runner := &fakeDocumentRunner{available: true, result: document.Result{Content: "# hi"}}
@@ -304,6 +300,25 @@ func TestReadDocumentAdapter_RejectsForbiddenFieldsBeforeInvoke(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, runtime.HostToolResultFailure, out.ResultType)
 			assert.Contains(t, out.HandlerError, field)
+			assert.Equal(t, 0, runner.callCount())
+		})
+	}
+}
+
+func TestReadDocumentAdapter_RejectsNonObjectArguments(t *testing.T) {
+	t.Parallel()
+
+	for _, arguments := range [][]byte{[]byte(`null`), []byte(`[]`), []byte(`"report.pdf"`)} {
+		t.Run(string(arguments), func(t *testing.T) {
+			t.Parallel()
+			runner := &fakeDocumentRunner{available: true, result: document.Result{Content: "# hi"}}
+			_, handler, err := newDocumentAdapter(runner, t.TempDir(), newToolCallQuota(nil))
+			require.NoError(t, err)
+			out, err := handler(context.Background(), runtime.ToolInvocation{
+				ToolName: documentToolName, ArgumentsJSON: arguments,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, runtime.HostToolResultFailure, out.ResultType)
 			assert.Equal(t, 0, runner.callCount())
 		})
 	}
@@ -400,7 +415,8 @@ func TestStarlarkAdapter_QuotaNotConsumedByInvalidArgs(t *testing.T) {
 
 	registry, cleanup := NewTaskToolRegistry(nil)
 	t.Cleanup(func() { require.NoError(t, cleanup()) })
-	taskRegistry := registry.(*TaskToolRegistry)
+	taskRegistry, ok := registry.(*TaskToolRegistry)
+	require.True(t, ok)
 	taskRegistry.starlarkRunner = evaluateStarlarkRunner{}
 
 	plan := modulespec.ResearchPlan{Config: researchspec.Config{
@@ -447,6 +463,113 @@ func TestTaskToolRegistry_CleanupRemovesCompilerDirectory(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, after)
 	require.NoError(t, cleanup(), "cleanup must be idempotent")
+}
+
+func TestGoToolAdapter_InvokeAndQuotaRollback(t *testing.T) {
+	t.Parallel()
+
+	const source = `import "context"
+
+type Input struct {
+	Query string ` + "`json:\"query\"`" + `
+}
+
+type Output struct {
+	Summary string ` + "`json:\"summary\"`" + `
+}
+
+func Invoke(_ context.Context, input Input) (ToolResponse[Output], error) {
+	if input.Query == "reject" {
+		return ToolResponse[Output]{
+			Accepted: false,
+			Issues:   []Issue{{Code: "rejected", Message: "rejected by test tool"}},
+		}, nil
+	}
+	return ToolResponse[Output]{Accepted: true, Output: &Output{Summary: "ok:" + input.Query}}, nil
+}
+`
+	const toolID = "tool_go_reject_00000000-0000-0000-0000-000000000003"
+	registry, cleanup := NewTaskToolRegistry(nil)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+	taskRegistry, ok := registry.(*TaskToolRegistry)
+	require.True(t, ok)
+	taskRegistry.RegisterToolDefinitions(map[string]plan.ToolSpec{
+		toolID: {
+			ID: toolID, Address: "go_tool.reject", Kind: string(config.AddressKindGo),
+			Description: "Reject or echo.", Source: source,
+		},
+	})
+	plan := modulespec.ResearchPlan{Config: researchspec.Config{
+		CollectionToolIDs: []string{toolID},
+		Policy:            researchspec.SessionPolicy{ToolCallQuota: map[string]int{toolID: 1}},
+	}}
+	_, handlers, err := registry.ToolsForPhase(context.Background(), research.PhaseCollection, plan, t.TempDir())
+	require.NoError(t, err)
+	handler := handlers[toolID]
+	require.NotNil(t, handler)
+
+	invalid, err := handler(context.Background(), runtime.ToolInvocation{
+		ToolName: toolID, ArgumentsJSON: []byte(`{"query":[]}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultFailure, invalid.ResultType)
+
+	rejected, err := handler(context.Background(), runtime.ToolInvocation{
+		ToolName: toolID, ArgumentsJSON: []byte(`{"query":"reject"}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, rejected.ResultType)
+	assert.Contains(t, rejected.TextResultForLLM, `"accepted":false`)
+
+	accepted, err := handler(context.Background(), runtime.ToolInvocation{
+		ToolName: toolID, ArgumentsJSON: []byte(`{"query":"ok"}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, accepted.ResultType)
+	assert.Contains(t, accepted.TextResultForLLM, `"accepted":true`)
+	assert.Contains(t, accepted.TextResultForLLM, `"summary":"ok:ok"`)
+
+	exhausted, err := handler(context.Background(), runtime.ToolInvocation{
+		ToolName: toolID, ArgumentsJSON: []byte(`{"query":"again"}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultFailure, exhausted.ResultType)
+	assert.Contains(t, strings.ToLower(exhausted.HandlerError), "quota")
+}
+
+type staticProtocolProvider struct {
+	specs    []runtime.HostToolSpec
+	handlers map[string]runtime.ToolHandler
+}
+
+func (p staticProtocolProvider) ToolsForPhase(context.Context, string, modulespec.ResearchPlan, string) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, error) {
+	return p.specs, p.handlers, nil
+}
+
+func TestTaskToolRegistry_IgnoresUnadvertisedProviderHandlers(t *testing.T) {
+	t.Parallel()
+
+	provider := staticProtocolProvider{
+		specs: []runtime.HostToolSpec{{Name: "advertised"}},
+		handlers: map[string]runtime.ToolHandler{
+			"advertised": func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+				return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "{}"}, nil
+			},
+			"hidden": func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+				return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "{}"}, nil
+			},
+		},
+	}
+	registry, cleanup := NewTaskToolRegistry(nil, provider)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+	specs, handlers, err := registry.ToolsForPhase(
+		context.Background(), research.PhaseCollectionQC, modulespec.ResearchPlan{}, t.TempDir(),
+	)
+	require.NoError(t, err)
+	require.Len(t, specs, 1)
+	assert.Equal(t, "advertised", specs[0].Name)
+	assert.Contains(t, handlers, "advertised")
+	assert.NotContains(t, handlers, "hidden")
 }
 
 func TestHostToolAdapters_Adversarial(t *testing.T) {
@@ -502,8 +625,8 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 		_, err := handler(context.Background(), runtime.ToolInvocation{})
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), secret)
-		assert.True(t, errors.Is(err, context.Canceled))
-		assert.Nil(t, errors.Unwrap(err))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NoError(t, errors.Unwrap(err))
 	})
 
 	t.Run("Probe4_ExternalToolEnvAndStderrRedactionIsolatedPerTask", func(t *testing.T) {
@@ -531,14 +654,11 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 		results := make([]runtime.ToolOutput, 2)
 		errs := make([]error, 2)
 		for index, handler := range []runtime.ToolHandler{handlerA, handlerB} {
-			index, handler := index, handler
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				results[index], errs[index] = handler(context.Background(), runtime.ToolInvocation{
 					ToolName: testExtToolID, ArgumentsJSON: []byte(`{"note":"probe"}`),
 				})
-			}()
+			})
 		}
 		wg.Wait()
 		for index := range results {
@@ -553,6 +673,7 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 		assert.Contains(t, stderrB.String(), redact.Placeholder)
 	})
 
+	//nolint:paralleltest // goleak.VerifyNone must observe this subtest without concurrent package tests.
 	t.Run("Probe5_ConcurrentRedactionStreamAndQuota", func(t *testing.T) {
 		defer goleak.VerifyNone(t)
 		const secret = "sk-probe5-concurrent-secret"
@@ -565,17 +686,15 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 		}, redactor)
 
 		var wg sync.WaitGroup
-		for i := 0; i < 16; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range 16 {
+			wg.Go(func() {
 				out, err := handler(context.Background(), runtime.ToolInvocation{})
-				assert.NoError(t, err)
+				require.NoError(t, err)
 				assert.NotContains(t, out.TextResultForLLM, secret)
 				_, writeErr := io.WriteString(writer, "x "+secret+" y\n")
-				assert.NoError(t, writeErr)
+				require.NoError(t, writeErr)
 				_ = quota.reserve("probe")
-			}()
+			})
 		}
 		wg.Wait()
 		require.NoError(t, writer.Close())
@@ -583,6 +702,7 @@ func TestHostToolAdapters_Adversarial(t *testing.T) {
 	})
 }
 
+//nolint:paralleltest // Helper subprocess modes use os.Exit and intentionally own process-global state.
 func TestExternalToolHelperProcess(t *testing.T) {
 	if os.Getenv("R42_TOOLS_EXTERNAL_HELPER") != "1" {
 		return

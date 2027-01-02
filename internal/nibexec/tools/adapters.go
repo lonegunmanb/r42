@@ -396,6 +396,9 @@ func parseReadDocumentArguments(raw []byte) (document.Input, error) {
 	if err := json.Unmarshal(trimmed, &object); err != nil {
 		return document.Input{}, fmt.Errorf("invalid r42_read_document arguments: %w", err)
 	}
+	if object == nil {
+		return document.Input{}, errors.New("invalid r42_read_document arguments: expected one JSON object")
+	}
 	for _, forbidden := range forbiddenDocumentFields {
 		if _, present := object[forbidden]; present {
 			return document.Input{}, fmt.Errorf("r42_read_document does not allow %q: document conversion is read-only and closed-world", forbidden)

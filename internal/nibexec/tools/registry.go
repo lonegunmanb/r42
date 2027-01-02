@@ -242,16 +242,6 @@ func (r *TaskToolRegistry) ToolsForPhase(
 				return nil, nil, err
 			}
 		}
-		for name, handler := range providerHandlers {
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
-			if _, exists := handlers[name]; exists {
-				continue
-			}
-			handlers[name] = RedactingToolHandler(handler, r.redactor)
-		}
 	}
 
 	return specs, handlers, nil
