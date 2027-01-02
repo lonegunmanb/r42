@@ -18,6 +18,7 @@ import (
 	r42concurrency "github.com/lonegunmanb/r42/internal/concurrency"
 	"github.com/lonegunmanb/r42/internal/config"
 	"github.com/lonegunmanb/r42/internal/debuglog"
+	"github.com/lonegunmanb/r42/internal/harness"
 	mcpspec "github.com/lonegunmanb/r42/internal/mcp/spec"
 	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/plan"
@@ -25,6 +26,7 @@ import (
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
 	"github.com/lonegunmanb/r42/internal/run"
 	s3spec "github.com/lonegunmanb/r42/internal/s3/spec"
+	"github.com/lonegunmanb/r42/internal/sandbox"
 	toolspec "github.com/lonegunmanb/r42/internal/tool/spec"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -44,6 +46,7 @@ type ResearchConfig struct {
 	childVariableDirectory string
 	stack                  []string
 	sensitiveVariables     map[string]struct{}
+	root                   bool
 	source                 bool
 	cleanupSource          func()
 	execution              *planExecution
@@ -357,6 +360,8 @@ func registerResearchBlocks() {
 	registerNativeResearchBlocks.Do(func() {
 		// go-defaults v1.4.0 lazily initializes its shared filler without synchronization.
 		defaults.SetDefaults(&struct{}{})
+		golden.RegisterBlock(new(sandbox.SandboxBlock))
+		golden.RegisterBlock(new(harness.HarnessBlock))
 		golden.RegisterBlock(new(provider.ModelProviderBlock))
 		golden.RegisterBlock(new(mcpspec.ServerBlock))
 		golden.RegisterBlock(new(toolspec.GoToolBlock))

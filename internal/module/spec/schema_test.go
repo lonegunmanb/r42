@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/r42/internal/executor"
 	"github.com/lonegunmanb/r42/internal/mcp"
@@ -1988,4 +1990,938 @@ research "static" "detail" {
 
 	assert.Equal(t, want, decoded.Config.SystemPrompt)
 	assert.NoDirExists(t, filepath.Join(runRoot, ".r42"))
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestEncodeResearchPlanPreservesReviseTriageGovernorAndTolerations(t *testing.T) {
+	registerSchemas()
+	golden.RegisterBlock(new(provider.ModelProviderBlock))
+	golden.RegisterBlock(new(researchspec.ResearchBlock))
+	directory := t.TempDir()
+	writeR42(t, directory, "main.r42.hcl", `
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+
+research "static" "market" {
+  model                    = "test-model"
+  system_prompt            = "Research carefully."
+  context_window           = 64000
+  auto_compact_token_limit = 32000
+  read_only_call_cap       = 4
+  tolerations = [
+    { key = "dedicated", operator = "Equal", value = "research", effect = "NoSchedule" },
+    { key = "preemptible", operator = "Exists", effect = "NoExecute" },
+  ]
+  qc {
+    criteria = { accuracy = "be accurate" }
+    revise_triage {
+      model_provider    = model_provider.fast
+      model             = "triage-model"
+      reasoning_effort  = "low"
+      timeout           = "5500ms"
+      max_output_tokens = 1024
+    }
+  }
+}
+`)
+
+	planned, err := planSource(directory, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	nodes := planned.Saved.Nodes()
+	require.Len(t, nodes, 1)
+
+	plan, err := modulespec.DecodeResearchPlan(nodes[0].Config)
+	require.NoError(t, err)
+	assert.Equal(t, 64000, plan.Config.ContextGovernor.ContextWindow)
+	assert.Equal(t, 32000, plan.Config.ContextGovernor.AutoCompactTokenLimit)
+	assert.Equal(t, 4, plan.Config.ContextGovernor.ReadOnlyCallCap)
+	require.Len(t, plan.Config.Tolerations, 2)
+	assert.Equal(t, "dedicated", plan.Config.Tolerations[0].Key)
+	assert.Equal(t, "preemptible", plan.Config.Tolerations[1].Key)
+	require.NotNil(t, plan.Config.QC)
+	require.NotNil(t, plan.Config.QC.ReviseTriage)
+	triage := plan.Config.QC.ReviseTriage
+	require.NotNil(t, triage.Model)
+	assert.Equal(t, "triage-model", *triage.Model)
+	assert.Equal(t, 5500*time.Millisecond, triage.Timeout)
+	assert.Equal(t, 1024, triage.MaxOutputTokens)
+	require.NotNil(t, plan.ReviseTriageProvider)
+	assert.Equal(t, "https://fast.example.test", plan.ReviseTriageProvider.Endpoint)
+}
+
+func findModuleSavedNode(t *testing.T, saved *internalplan.Plan, address string) internalplan.NodeSpec {
+	t.Helper()
+	for _, node := range saved.Nodes() {
+		if node.Address == address {
+			return node
+		}
+	}
+	require.FailNowf(t, "missing saved node", "node %q was not found", address)
+	return internalplan.NodeSpec{}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanValidatesPartialReviseTriageProviderChain(t *testing.T) {
+	registerSchemas()
+	providerSource := `
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+`
+	seedSource := `
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+`
+	cases := []struct {
+		name             string
+		researchProvider string
+		qcProvider       string
+		reviseProvider   string
+		wantExplicitNull bool
+	}{
+		{name: "revise triage null", reviseProvider: "model_provider = null", wantExplicitNull: true},
+		{name: "qc null", qcProvider: "model_provider = null", wantExplicitNull: true},
+		{name: "research null", researchProvider: "model_provider = null", wantExplicitNull: true},
+		{name: "all omitted"},
+		{
+			name:           "child address masks ancestor null",
+			qcProvider:     "model_provider = null",
+			reviseProvider: "model_provider = model_provider.fast",
+		},
+	}
+	for _, tc := range cases {
+		t.Run("static/"+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeR42(t, root, "main.r42.hcl", providerSource+seedSource+fmt.Sprintf(`
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  %s
+  qc {
+    criteria = { coverage = "Check coverage." }
+    %s
+    revise_triage {
+      %s
+    }
+  }
+}
+`, tc.researchProvider, tc.qcProvider, tc.reviseProvider))
+			_, err := planSource(root, executor.ResearchConfigOptions{})
+			if tc.wantExplicitNull {
+				require.ErrorContains(t, err, "revise_triage model_provider cannot be explicitly null")
+				return
+			}
+			require.NoError(t, err)
+		})
+		t.Run("dynamic/"+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeR42(t, root, "main.r42.hcl", providerSource+seedSource+fmt.Sprintf(`
+research "dynamic" "summary" {
+  tasks = [{
+    model         = "model"
+    system_prompt = "Summarize."
+    prompt        = research.static.seed.result
+    %s
+    qc = {
+      criteria = { coverage = "Check coverage." }
+      %s
+      revise_triage = {
+        %s
+      }
+    }
+  }]
+}
+`, tc.researchProvider, tc.qcProvider, tc.reviseProvider))
+			_, err := planSource(root, executor.ResearchConfigOptions{})
+			if tc.wantExplicitNull {
+				require.ErrorContains(t, err, "revise_triage model_provider cannot be explicitly null")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanResolvesDeferredReviseTriageProviderAfterRootPlan(t *testing.T) {
+	registerSchemas()
+	providerSource := `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+`
+	seedSource := `
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+`
+	staticSummary := `
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria      = { coverage = "Check coverage." }
+    revise_triage {}
+  }
+}
+`
+	dynamicSummary := `
+research "dynamic" "summary" {
+  tasks = [{
+    model         = "model"
+    system_prompt = "Summarize."
+    prompt        = research.static.seed.result
+    qc = {
+      criteria      = { coverage = "Check coverage." }
+      revise_triage = {}
+    }
+  }]
+}
+`
+	for _, mode := range []string{"static", "dynamic"} {
+		summary := staticSummary
+		address := "research.static.summary"
+		if mode == "dynamic" {
+			summary = dynamicSummary
+			address = "research.dynamic.summary"
+		}
+		t.Run(mode+"/zero root providers fails in plan", func(t *testing.T) {
+			root := t.TempDir()
+			writeR42(t, root, "main.r42.hcl", seedSource+summary)
+			_, err := planSource(root, executor.ResearchConfigOptions{})
+			require.ErrorContains(t, err, "revise_triage model_provider")
+		})
+		t.Run(mode+"/root provider resolves plan-known binding", func(t *testing.T) {
+			root := t.TempDir()
+			writeR42(t, root, "main.r42.hcl", providerSource+seedSource+summary)
+			planned, err := planSource(root, executor.ResearchConfigOptions{})
+			require.NoError(t, err)
+			node := findModuleSavedNode(t, planned.Saved, address)
+			if mode == "static" {
+				decoded, err := modulespec.DecodeResearchPlan(node.Config)
+				require.NoError(t, err)
+				require.NotNil(t, decoded.ReviseTriageProvider)
+				assert.Equal(t, "https://primary.example.test", decoded.ReviseTriageProvider.Endpoint)
+				resolved, err := decoded.Resolve(researchspec.Config{
+					Model:        "model",
+					SystemPrompt: "Summarize.",
+					QC: &researchspec.QCConfig{
+						Criteria: cty.MapVal(map[string]cty.Value{"coverage": cty.StringVal("Check coverage.")}),
+						ReviseTriage: &researchspec.ReviseTriageConfig{
+							Timeout:         60 * time.Second,
+							MaxOutputTokens: 2048,
+						},
+					},
+				})
+				require.NoError(t, err)
+				require.NotNil(t, resolved.ReviseTriageProvider)
+				assert.Equal(t, "https://primary.example.test", resolved.ReviseTriageProvider.Endpoint)
+				return
+			}
+			decoded, err := modulespec.DecodeDynamicResearchPlan(node.Config)
+			require.NoError(t, err)
+			resolved, err := decoded.Resolve(researchspec.Config{
+				Model:        "model",
+				SystemPrompt: "Summarize.",
+				QC: &researchspec.QCConfig{
+					Criteria: cty.MapVal(map[string]cty.Value{"coverage": cty.StringVal("Check coverage.")}),
+					ReviseTriage: &researchspec.ReviseTriageConfig{
+						Timeout:         60 * time.Second,
+						MaxOutputTokens: 2048,
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resolved.ReviseTriageProvider)
+			assert.Equal(t, "https://primary.example.test", resolved.ReviseTriageProvider.Endpoint)
+		})
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanProjectsDeferredTriageAndTolerationShapes(t *testing.T) {
+	registerSchemas()
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+research "static" "literal" {
+  model         = "model"
+  system_prompt = "Summarize."
+  tolerations = [{ key = "pool", value = "research", effect = "NoSchedule" }]
+  qc {
+    criteria      = { coverage = "Check coverage." }
+    revise_triage { model = "fast-model" }
+  }
+}
+research "static" "deferred" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  tolerations = [{ key = "pool", value = "research", effect = "NoSchedule" }]
+  qc {
+    criteria      = { coverage = "Check coverage." }
+    revise_triage { model = "fast-model" }
+  }
+}
+research "static" "omitted" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+  }
+}
+output "literal_triage_model" {
+  value = one(one(research.static.literal.qc).revise_triage).model
+}
+output "deferred_triage_model" {
+  value = one(one(research.static.deferred.qc).revise_triage).model
+}
+output "omitted_triage" {
+  value = one(one(research.static.omitted.qc).revise_triage)
+}
+output "literal_toleration" {
+  value = research.static.literal.tolerations[0]
+}
+output "deferred_toleration" {
+  value = research.static.deferred.tolerations[0]
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "fast-model", planned.Outputs["literal_triage_model"].Value.AsString())
+	assert.Equal(t, "fast-model", planned.Outputs["deferred_triage_model"].Value.AsString())
+	assert.True(t, planned.Outputs["omitted_triage"].Value.IsNull())
+
+	literal, _ := planned.Outputs["literal_toleration"].Value.UnmarkDeep()
+	deferred, _ := planned.Outputs["deferred_toleration"].Value.UnmarkDeep()
+	for _, value := range []cty.Value{literal, deferred} {
+		require.True(t, value.Type().IsObjectType())
+		assert.Equal(t, "Equal", value.GetAttr("operator").AsString())
+		assert.Equal(t, "pool", value.GetAttr("key").AsString())
+		assert.Equal(t, "research", value.GetAttr("value").AsString())
+		assert.Equal(t, "NoSchedule", value.GetAttr("effect").AsString())
+	}
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanRejectsTypedNullToleration(t *testing.T) {
+	registerSchemas()
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+variable "rules" {
+  type    = list(object({ key = string, effect = string, value = string }))
+  default = [null]
+}
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  tolerations   = var.rules
+}
+`)
+
+	_, err := planSource(root, executor.ResearchConfigOptions{})
+	require.ErrorContains(t, err, "tolerations[0]")
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanRedactsSensitiveTolerationsAcrossCodec(t *testing.T) {
+	registerSchemas()
+	const sentinel = "qc-fake-private-pool-name"
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+variable "pool" {
+  type      = string
+  sensitive = true
+  default   = "`+sentinel+`"
+}
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  tolerations = [{ key = "pool", value = var.pool, effect = "NoSchedule" }]
+}
+research "dynamic" "summary" {
+  tasks = [{
+    model         = "model"
+    system_prompt = "Summarize."
+    tolerations = [{ key = "pool", value = var.pool, effect = "NoSchedule" }]
+  }]
+}
+output "static_pool" {
+  value = research.static.summary.tolerations[0].value
+}
+output "dynamic_pool" {
+  value = research.dynamic.summary.tasks[0].tolerations[0].value
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	for _, name := range []string{"static_pool", "dynamic_pool"} {
+		output := planned.Outputs[name]
+		assert.True(t, corespec.IsSensitive(output.Value), name)
+		unmarked, _ := output.Value.Unmark()
+		assert.Equal(t, sentinel, unmarked.AsString(), name)
+	}
+	display, err := internalplan.Display(planned.Saved)
+	require.NoError(t, err)
+	assert.Contains(t, display, "<sensitive>")
+	assert.NotContains(t, display, sentinel)
+
+	path := filepath.Join(t.TempDir(), "tolerations.r42plan")
+	_, err = internalplan.Save(path, planned.Saved)
+	require.NoError(t, err)
+	reloaded, err := internalplan.Load(path)
+	require.NoError(t, err)
+	for _, node := range reloaded.Nodes() {
+		require.True(t, node.Config.Type().HasAttribute("payload"), node.Address)
+		assert.True(t, corespec.IsSensitive(node.Config.GetAttr("payload")), node.Address)
+	}
+	reloadedDisplay, err := internalplan.Display(reloaded)
+	require.NoError(t, err)
+	assert.NotContains(t, reloadedDisplay, sentinel)
+	for _, name := range []string{"static_pool", "dynamic_pool"} {
+		assert.True(t, corespec.IsSensitive(reloaded.Outputs()[name].Value), name)
+	}
+
+	staticNode := findModuleSavedNode(t, reloaded, "research.static.summary")
+	staticPlan, err := modulespec.DecodeResearchPlan(staticNode.Config)
+	require.NoError(t, err)
+	require.Len(t, staticPlan.Config.Tolerations, 1)
+	assert.Equal(t, sentinel, staticPlan.Config.Tolerations[0].Value)
+
+	dynamicNode := findModuleSavedNode(t, reloaded, "research.dynamic.summary")
+	dynamicPlan, err := modulespec.DecodeDynamicResearchPlan(dynamicNode.Config)
+	require.NoError(t, err)
+	tasks, _, err := researchspec.DecodeDynamicTasks(dynamicPlan.Tasks)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Len(t, tasks[0].Tolerations, 1)
+	assert.Equal(t, sentinel, tasks[0].Tolerations[0].Value)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanRedactsSensitiveReviseTriageScalars(t *testing.T) {
+	registerSchemas()
+	const sentinel = "private-triage-model"
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+variable "triage_model" {
+  type      = string
+  sensitive = true
+  default   = "`+sentinel+`"
+}
+variable "max_output_tokens" {
+  type      = number
+  sensitive = true
+  default   = 1024
+}
+variable "context_window" {
+  type      = number
+  sensitive = true
+  default   = 64000
+}
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+research "static" "summary" {
+  model                    = "model"
+  system_prompt            = "Summarize."
+  context_window           = var.context_window
+  qc {
+    criteria = { coverage = "Check coverage." }
+    revise_triage {
+      model             = var.triage_model
+      max_output_tokens = var.max_output_tokens
+    }
+  }
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	node := findModuleSavedNode(t, planned.Saved, "research.static.summary")
+	assert.True(t, corespec.IsSensitive(node.Config.GetAttr("payload")))
+	decoded, err := modulespec.DecodeResearchPlan(node.Config)
+	require.NoError(t, err)
+	assert.Equal(t, 64000, decoded.Config.ContextGovernor.ContextWindow)
+	require.NotNil(t, decoded.Config.QC)
+	require.NotNil(t, decoded.Config.QC.ReviseTriage)
+	require.NotNil(t, decoded.Config.QC.ReviseTriage.Model)
+	assert.Equal(t, sentinel, *decoded.Config.QC.ReviseTriage.Model)
+	assert.Equal(t, 1024, decoded.Config.QC.ReviseTriage.MaxOutputTokens)
+
+	display, err := internalplan.Display(planned.Saved)
+	require.NoError(t, err)
+	assert.Contains(t, display, "<sensitive>")
+	assert.NotContains(t, display, sentinel)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanEnforcesDynamicReviseTriageScope(t *testing.T) {
+	registerSchemas()
+	t.Run("top-level revise_triage is rejected", func(t *testing.T) {
+		root := t.TempDir()
+		writeR42(t, root, "main.r42.hcl", `
+research "dynamic" "summary" {
+  tasks = [{
+    model         = "model"
+    system_prompt = "Summarize."
+    revise_triage = {}
+  }]
+}
+`)
+		_, err := planSource(root, executor.ResearchConfigOptions{})
+		require.ErrorContains(t, err, "revise_triage")
+		require.ErrorContains(t, err, "qc")
+	})
+	t.Run("revise_triage under qc remains enabled after resolve", func(t *testing.T) {
+		root := t.TempDir()
+		writeR42(t, root, "main.r42.hcl", `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://primary.example.test"
+}
+research "dynamic" "summary" {
+  tasks = [{
+    model         = "model"
+    system_prompt = "Summarize."
+    qc = {
+      criteria      = { coverage = "Check coverage." }
+      revise_triage = {}
+    }
+  }]
+}
+`)
+		planned, err := planSource(root, executor.ResearchConfigOptions{})
+		require.NoError(t, err)
+		node := findModuleSavedNode(t, planned.Saved, "research.dynamic.summary")
+		decoded, err := modulespec.DecodeDynamicResearchPlan(node.Config)
+		require.NoError(t, err)
+		tasks, _, err := researchspec.DecodeDynamicTasks(decoded.Tasks)
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		require.NotNil(t, tasks[0].QC)
+		require.NotNil(t, tasks[0].QC.ReviseTriage)
+		resolved, err := decoded.Resolve(tasks[0])
+		require.NoError(t, err)
+		require.NotNil(t, resolved.ReviseTriageProvider)
+		assert.Equal(t, "https://primary.example.test", resolved.ReviseTriageProvider.Endpoint)
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanChildReviseTriageInheritsRootDefaultProvider(t *testing.T) {
+	registerSchemas()
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	require.NoError(t, os.Mkdir(child, 0o755))
+	writeR42(t, child, "main.r42.hcl", `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://child.example.test"
+}
+research "static" "summary" {
+  model         = "test-model"
+  system_prompt = "Child research."
+  qc {
+    criteria      = { coverage = "Check coverage." }
+    revise_triage {}
+  }
+}
+`)
+	writeR42(t, root, "main.r42.hcl", `
+model_provider "primary" {
+  type     = "openai"
+  endpoint = "https://root.example.test"
+}
+module "child" {
+  source = "./child"
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	moduleNode := findModuleSavedNode(t, planned.Saved, "module.child")
+	require.NotNil(t, moduleNode.Module)
+	require.NotNil(t, moduleNode.Module.Plan)
+
+	path := filepath.Join(t.TempDir(), "child.r42plan")
+	_, err = internalplan.Save(path, moduleNode.Module.Plan)
+	require.NoError(t, err)
+	reloaded, err := internalplan.Load(path)
+	require.NoError(t, err)
+	summaryNode := findModuleSavedNode(t, reloaded, "research.static.summary")
+	decoded, err := modulespec.DecodeResearchPlan(summaryNode.Config)
+	require.NoError(t, err)
+	require.NotNil(t, decoded.ReviseTriageProvider)
+	assert.Equal(t, "https://root.example.test", decoded.ReviseTriageProvider.Endpoint)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanRedactsSensitiveDeferredIteratorTriageModel(t *testing.T) {
+	registerSchemas()
+	const sentinel = "private-iterator-triage-model"
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+variable "triage_model" {
+  type      = string
+  sensitive = true
+  default   = "`+sentinel+`"
+}
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+    dynamic "revise_triage" {
+      for_each = [var.triage_model]
+      content {
+        model = revise_triage.value
+      }
+    }
+  }
+}
+output "chosen_model" {
+  value = one(one(research.static.summary.qc).revise_triage).model
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	output := planned.Outputs["chosen_model"]
+	assert.True(t, corespec.IsSensitive(output.Value))
+	unmarked, _ := output.Value.Unmark()
+	assert.Equal(t, sentinel, unmarked.AsString())
+
+	display, err := internalplan.Display(planned.Saved)
+	require.NoError(t, err)
+	assert.Contains(t, display, "<sensitive>")
+	assert.NotContains(t, display, sentinel)
+
+	path := filepath.Join(t.TempDir(), "iterator-triage.r42plan")
+	_, err = internalplan.Save(path, planned.Saved)
+	require.NoError(t, err)
+	reloaded, err := internalplan.Load(path)
+	require.NoError(t, err)
+	node := findModuleSavedNode(t, reloaded, "research.static.summary")
+	assert.True(t, corespec.IsSensitive(node.Config.GetAttr("payload")))
+	assert.True(t, corespec.IsSensitive(reloaded.Outputs()["chosen_model"].Value))
+	reloadedDisplay, err := internalplan.Display(reloaded)
+	require.NoError(t, err)
+	assert.Contains(t, reloadedDisplay, "<sensitive>")
+	assert.NotContains(t, reloadedDisplay, sentinel)
+
+	decoded, err := modulespec.DecodeResearchPlan(node.Config)
+	require.NoError(t, err)
+	require.NotEmpty(t, decoded.Expression)
+	expression, diagnostics := hclsyntax.ParseExpression([]byte(decoded.Expression), "saved-r42-expression", hcl.InitialPos)
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	variables := reloaded.Context()
+	variables["var"] = cty.ObjectVal(map[string]cty.Value{
+		"triage_model": corespec.MarkSensitive(cty.StringVal(sentinel)),
+	})
+	variables["research"] = cty.ObjectVal(map[string]cty.Value{
+		"static": cty.ObjectVal(map[string]cty.Value{
+			"seed": cty.ObjectVal(map[string]cty.Value{
+				"result": cty.StringVal("seed result"),
+			}),
+		}),
+	})
+	task, diagnostics := expression.Value(&hcl.EvalContext{Variables: variables})
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	config, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	require.NotNil(t, config.QC)
+	require.NotNil(t, config.QC.ReviseTriage)
+	require.NotNil(t, config.QC.ReviseTriage.Model)
+	assert.Equal(t, sentinel, *config.QC.ReviseTriage.Model)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanRedactsNestedSensitiveDeferredIteratorTriageModel(t *testing.T) {
+	registerSchemas()
+	const sentinel = "private-nested-iterator-triage-model"
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+variable "triage_model" {
+  type      = string
+  sensitive = true
+  default   = "`+sentinel+`"
+}
+model_provider "fast" {
+  type     = "openai"
+  endpoint = "https://fast.example.test"
+}
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+    dynamic "revise_triage" {
+      for_each = [{ model = var.triage_model }]
+      content {
+        model = revise_triage.value.model
+      }
+    }
+  }
+}
+output "chosen_model" {
+  value = one(one(research.static.summary.qc).revise_triage).model
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	output := planned.Outputs["chosen_model"]
+	assert.True(t, corespec.IsSensitive(output.Value))
+	unmarked, _ := output.Value.Unmark()
+	assert.Equal(t, sentinel, unmarked.AsString())
+
+	display, err := internalplan.Display(planned.Saved)
+	require.NoError(t, err)
+	assert.NotContains(t, display, sentinel)
+
+	path := filepath.Join(t.TempDir(), "nested-iterator-triage.r42plan")
+	_, err = internalplan.Save(path, planned.Saved)
+	require.NoError(t, err)
+	reloaded, err := internalplan.Load(path)
+	require.NoError(t, err)
+	node := findModuleSavedNode(t, reloaded, "research.static.summary")
+	assert.True(t, corespec.IsSensitive(node.Config.GetAttr("payload")))
+	assert.True(t, corespec.IsSensitive(reloaded.Outputs()["chosen_model"].Value))
+	reloadedDisplay, err := internalplan.Display(reloaded)
+	require.NoError(t, err)
+	assert.NotContains(t, reloadedDisplay, sentinel)
+
+	decoded, err := modulespec.DecodeResearchPlan(node.Config)
+	require.NoError(t, err)
+	assert.NotContains(t, decoded.Expression, sentinel)
+	expression, diagnostics := hclsyntax.ParseExpression([]byte(decoded.Expression), "saved-r42-expression", hcl.InitialPos)
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	variables := reloaded.Context()
+	variables["var"] = cty.ObjectVal(map[string]cty.Value{
+		"triage_model": corespec.MarkSensitive(cty.StringVal(sentinel)),
+	})
+	variables["research"] = cty.ObjectVal(map[string]cty.Value{
+		"static": cty.ObjectVal(map[string]cty.Value{
+			"seed": cty.ObjectVal(map[string]cty.Value{
+				"result": cty.StringVal("seed result"),
+			}),
+		}),
+	})
+	task, diagnostics := expression.Value(&hcl.EvalContext{Variables: variables})
+	require.False(t, diagnostics.HasErrors(), diagnostics.Error())
+	config, err := researchspec.DecodeDynamicTask(task)
+	require.NoError(t, err)
+	require.NotNil(t, config.QC)
+	require.NotNil(t, config.QC.ReviseTriage)
+	require.NotNil(t, config.QC.ReviseTriage.Model)
+	assert.Equal(t, sentinel, *config.QC.ReviseTriage.Model)
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanRejectsInvalidDeferredQCQuotaWithoutPanic(t *testing.T) {
+	registerSchemas()
+	t.Run("invalid known quota entry reports diagnostic", func(t *testing.T) {
+		root := t.TempDir()
+		writeR42(t, root, "main.r42.hcl", `
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+    tool_call_quota = {
+      first  = 1
+      second = "not-a-number"
+    }
+  }
+}
+`)
+		_, err := planSource(root, executor.ResearchConfigOptions{})
+		require.ErrorContains(t, err, "tool_call_quota")
+		require.ErrorContains(t, err, "second")
+	})
+
+	t.Run("valid deferred integer quotas retain both values", func(t *testing.T) {
+		root := t.TempDir()
+		writeR42(t, root, "main.r42.hcl", `
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+external_tool "lookup" {
+  description = "Look up evidence"
+  program     = ["lookup"]
+  input_type  = object({})
+  output_type = string
+}
+external_tool "search" {
+  description = "Search evidence"
+  program     = ["search"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+research "static" "summary" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  qc {
+    criteria = { coverage = "Check coverage." }
+    tool_ids = [external_tool.lookup.id, external_tool.search.id]
+    tool_call_quota = {
+      (external_tool.lookup.id) = 2
+      (external_tool.search.id) = 3
+    }
+  }
+}
+output "quotas" {
+  value = one(research.static.summary.qc).tool_call_quota
+}
+`)
+		planned, err := planSource(root, executor.ResearchConfigOptions{})
+		require.NoError(t, err)
+		quotas := planned.Outputs["quotas"].Value
+		require.True(t, quotas.Type().IsObjectType() || quotas.Type().IsMapType())
+		var lookupID, searchID string
+		for id, tool := range planned.Saved.Tools() {
+			switch tool.Address {
+			case "external_tool.lookup":
+				lookupID = id
+			case "external_tool.search":
+				searchID = id
+			}
+		}
+		require.NotEmpty(t, lookupID)
+		require.NotEmpty(t, searchID)
+		assert.Equal(t, cty.NumberIntVal(2), quotas.Index(cty.StringVal(lookupID)))
+		assert.Equal(t, cty.NumberIntVal(3), quotas.Index(cty.StringVal(searchID)))
+	})
+}
+
+//nolint:paralleltest // Golden's block registry is process-global.
+func TestModulePlanExistsTolerationExportsEmptyValue(t *testing.T) {
+	registerSchemas()
+	root := t.TempDir()
+	writeR42(t, root, "main.r42.hcl", `
+external_tool "finish" {
+  description = "Return a result at apply time"
+  program     = ["finish"]
+  input_type  = object({})
+  output_type = string
+}
+research "static" "seed" {
+  model             = "seed-model"
+  system_prompt     = "Produce the subject."
+  terminate_tool_id = external_tool.finish.id
+}
+research "static" "literal" {
+  model         = "model"
+  system_prompt = "Summarize."
+  tolerations = [{ key = "pool", operator = "Exists", effect = "NoSchedule" }]
+}
+research "static" "deferred" {
+  model         = "model"
+  system_prompt = "Summarize."
+  prompt        = research.static.seed.result
+  tolerations = [{ key = "pool", operator = "Exists", effect = "NoSchedule" }]
+}
+output "literal_value_length" {
+  value = length(research.static.literal.tolerations[0].value)
+}
+output "deferred_value_length" {
+  value = length(research.static.deferred.tolerations[0].value)
+}
+`)
+
+	planned, err := planSource(root, executor.ResearchConfigOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, cty.NumberIntVal(0), planned.Outputs["literal_value_length"].Value)
+	assert.Equal(t, cty.NumberIntVal(0), planned.Outputs["deferred_value_length"].Value)
 }

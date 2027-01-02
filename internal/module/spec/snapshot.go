@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -15,11 +16,13 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/r42/internal/config"
+	"github.com/lonegunmanb/r42/internal/harness"
 	"github.com/lonegunmanb/r42/internal/mcp"
 	mcpspec "github.com/lonegunmanb/r42/internal/mcp/spec"
 	internalplan "github.com/lonegunmanb/r42/internal/plan"
 	"github.com/lonegunmanb/r42/internal/provider"
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
+	"github.com/lonegunmanb/r42/internal/sandbox"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
 	"github.com/lonegunmanb/r42/internal/tool/gotool"
 	toolspec "github.com/lonegunmanb/r42/internal/tool/spec"
@@ -30,60 +33,119 @@ import (
 
 type ResearchPlan struct {
 	Config               researchspec.Config
+	SensitiveAttrs       []string
 	Provider             *provider.Config
 	CollectionProvider   *provider.Config
 	QCProvider           *provider.Config
+	ReviseTriageProvider *provider.Config
 	CollectionQCProvider *provider.Config
 	Expression           string
+	ModuleScope          string
 	Providers            map[string]*provider.Config
+	RootProviders        map[string]*provider.Config
+	Sandbox              *sandbox.Spec
+	Harness              *harness.Spec
+	CollectionPhase      *PhaseExecutionSpec
+	CollectionQCPhase    *PhaseExecutionSpec
+	QCPhase              *PhaseExecutionSpec
+	RootDefaultsCatalog  config.RootDefaultsCatalog
+	Sandboxes            map[string]sandbox.Spec
+	RootSandboxes        map[string]sandbox.Spec
+	Harnesses            map[string]harness.Spec
+	RootHarnesses        map[string]harness.Spec
 	MCPServers           []mcp.Config
 	MCPTools             mcp.ToolRegistry
 	MCPResources         mcp.ResourceRegistry
+	source               *researchSnapshot
+}
+
+// PhaseExecutionSpec captures the resolved execution target for one research
+// phase after Post-Root-Plan default resolution.
+type PhaseExecutionSpec struct {
+	HarnessAddr       string        `json:"harness_addr,omitempty"`
+	HarnessScope      string        `json:"harness_scope,omitempty"`
+	Harness           *harness.Spec `json:"harness,omitempty"`
+	ModelProviderAddr string        `json:"model_provider_addr,omitempty"`
+	Model             string        `json:"model,omitempty"`
+}
+
+// RootExecutionSnapshot carries root-level execution facts injected into
+// research plan snapshots during Post-Root-Plan finalization.
+type RootExecutionSnapshot struct {
+	Catalog            config.RootDefaultsCatalog
+	Providers          map[string]*provider.Config
+	Sandboxes          map[string]sandbox.Spec
+	Harnesses          map[string]harness.Spec
+	SensitiveHarnesses map[string]bool
 }
 
 type researchSnapshot struct {
-	Expression                      string                       `json:"expression,omitempty"`
-	Providers                       map[string]*providerSnapshot `json:"providers,omitempty"`
-	PhaseMode                       researchspec.PhaseMode       `json:"phase_mode,omitempty"`
-	Model                           string                       `json:"model"`
-	Profile                         string                       `json:"profile,omitempty"`
-	ReasoningEffort                 *string                      `json:"reasoning_effort,omitempty"`
-	SystemPrompt                    string                       `json:"system_prompt"`
-	FinalQCStrictness               string                       `json:"final_qc_strictness,omitempty"`
-	Prompt                          *string                      `json:"prompt,omitempty"`
-	MaxProtocolAttempts             int                          `json:"max_protocol_attempts"`
-	TimeoutNanoseconds              *int64                       `json:"timeout_nanoseconds,omitempty"`
-	Retry                           provider.RetryOverride       `json:"retry"`
-	Policy                          policySnapshot               `json:"policy"`
-	Artifacts                       []researchspec.Artifact      `json:"artifacts"`
-	Imports                         []importArtifactSnapshot     `json:"imports,omitempty"`
-	ToolUses                        []toolUseSnapshot            `json:"tool_uses,omitempty"`
-	QC                              *qcSnapshot                  `json:"qc,omitempty"`
-	Provider                        *providerSnapshot            `json:"provider,omitempty"`
-	CollectionProvider              *providerSnapshot            `json:"collection_provider,omitempty"`
-	TerminateToolID                 *string                      `json:"terminate_tool_id,omitempty"`
-	TerminateToolIDSet              bool                         `json:"terminate_tool_id_set,omitempty"`
-	QCProvider                      *providerSnapshot            `json:"qc_provider,omitempty"`
-	CollectionToolIDs               []string                     `json:"collection_tool_ids,omitempty"`
-	CollectionMCPToolIDs            []string                     `json:"collection_mcp_tool_ids,omitempty"`
-	CollectionMCPResourceIDs        []string                     `json:"collection_mcp_resource_ids,omitempty"`
-	MCPServers                      []mcp.Config                 `json:"mcp_servers,omitempty"`
-	MCPTools                        mcp.ToolRegistry             `json:"mcp_tools,omitempty"`
-	MCPResources                    mcp.ResourceRegistry         `json:"mcp_resources,omitempty"`
-	CollectionAllowedBuiltinTools   []string                     `json:"collection_allowed_builtin_tools,omitempty"`
-	CollectionQCAllowedBuiltinTools []string                     `json:"collection_qc_allowed_builtin_tools,omitempty"`
-	ResearchAllowedBuiltinTools     []string                     `json:"research_allowed_builtin_tools,omitempty"`
-	FinalQCAllowedBuiltinTools      []string                     `json:"final_qc_allowed_builtin_tools,omitempty"`
-	CollectionSkillDirectories      []string                     `json:"collection_skill_directories,omitempty"`
-	CollectionSkills                []string                     `json:"collection_skills,omitempty"`
-	CollectionDisabledSkills        []string                     `json:"collection_disabled_skills,omitempty"`
-	CollectionBatchSize             int                          `json:"collection_batch_size,omitempty"`
-	CollectionBatchSizeSet          bool                         `json:"collection_batch_size_set,omitempty"`
-	MaxCollectionRounds             *int                         `json:"max_collection_rounds,omitempty"`
-	MaxCollectionRoundsSet          bool                         `json:"max_collection_rounds_set,omitempty"`
-	CollectionQC                    *collectionQCSnapshot        `json:"collection_qc,omitempty"`
-	CollectionQCProvider            *providerSnapshot            `json:"collection_qc_provider,omitempty"`
-	Starlark                        researchspec.StarlarkConfig  `json:"starlark"`
+	Expression                      string                                       `json:"expression,omitempty"`
+	ModuleScope                     string                                       `json:"module_scope,omitempty"`
+	SensitiveAttrs                  []string                                     `json:"sensitive_attrs,omitempty"`
+	Providers                       map[string]*providerSnapshot                 `json:"providers,omitempty"`
+	RootProviders                   map[string]*providerSnapshot                 `json:"root_providers,omitempty"`
+	Sandbox                         *sandbox.Spec                                `json:"sandbox,omitempty"`
+	Harness                         *harness.Spec                                `json:"harness,omitempty"`
+	CollectionPhase                 *PhaseExecutionSpec                          `json:"collection_phase,omitempty"`
+	CollectionQCPhase               *PhaseExecutionSpec                          `json:"collection_qc_phase,omitempty"`
+	QCPhase                         *PhaseExecutionSpec                          `json:"qc_phase,omitempty"`
+	SandboxRef                      config.OptionalRef                           `json:"sandbox_ref,omitzero"`
+	HarnessRef                      config.OptionalRef                           `json:"harness_ref,omitzero"`
+	ModelProviderRef                config.OptionalRef                           `json:"model_provider_ref,omitzero"`
+	CollectionModelProviderRef      config.OptionalRef                           `json:"collection_model_provider_ref,omitzero"`
+	Collection                      *collectionSnapshot                          `json:"collection,omitempty"`
+	RootDefaultsCatalog             *config.RootDefaultsCatalog                  `json:"root_defaults_catalog,omitempty"`
+	Sandboxes                       map[string]sandbox.Spec                      `json:"sandboxes,omitempty"`
+	RootSandboxes                   map[string]sandbox.Spec                      `json:"root_sandboxes,omitempty"`
+	Harnesses                       map[string]harness.Spec                      `json:"harnesses,omitempty"`
+	RootHarnesses                   map[string]harness.Spec                      `json:"root_harnesses,omitempty"`
+	PhaseMode                       researchspec.PhaseMode                       `json:"phase_mode,omitempty"`
+	Model                           string                                       `json:"model"`
+	Profile                         string                                       `json:"profile,omitempty"`
+	ReasoningEffort                 *string                                      `json:"reasoning_effort,omitempty"`
+	SystemPrompt                    string                                       `json:"system_prompt"`
+	FinalQCStrictness               string                                       `json:"final_qc_strictness,omitempty"`
+	Prompt                          *string                                      `json:"prompt,omitempty"`
+	MaxProtocolAttempts             int                                          `json:"max_protocol_attempts"`
+	TimeoutNanoseconds              *int64                                       `json:"timeout_nanoseconds,omitempty"`
+	Retry                           provider.RetryOverride                       `json:"retry"`
+	Policy                          policySnapshot                               `json:"policy"`
+	Artifacts                       []researchspec.Artifact                      `json:"artifacts"`
+	Imports                         []importArtifactSnapshot                     `json:"imports,omitempty"`
+	ToolUses                        []toolUseSnapshot                            `json:"tool_uses,omitempty"`
+	QC                              *qcSnapshot                                  `json:"qc,omitempty"`
+	Provider                        *providerSnapshot                            `json:"provider,omitempty"`
+	CollectionProvider              *providerSnapshot                            `json:"collection_provider,omitempty"`
+	TerminateToolID                 *string                                      `json:"terminate_tool_id,omitempty"`
+	TerminateToolIDSet              bool                                         `json:"terminate_tool_id_set,omitempty"`
+	QCProvider                      *providerSnapshot                            `json:"qc_provider,omitempty"`
+	ReviseTriageProvider            *providerSnapshot                            `json:"revise_triage_provider,omitempty"`
+	ReviseTriageProjection          *researchspec.ReviseTriageProviderProjection `json:"revise_triage_projection,omitempty"`
+	CollectionToolIDs               []string                                     `json:"collection_tool_ids,omitempty"`
+	CollectionMCPToolIDs            []string                                     `json:"collection_mcp_tool_ids,omitempty"`
+	CollectionMCPResourceIDs        []string                                     `json:"collection_mcp_resource_ids,omitempty"`
+	MCPServers                      []mcp.Config                                 `json:"mcp_servers,omitempty"`
+	MCPTools                        mcp.ToolRegistry                             `json:"mcp_tools,omitempty"`
+	MCPResources                    mcp.ResourceRegistry                         `json:"mcp_resources,omitempty"`
+	CollectionAllowedBuiltinTools   []string                                     `json:"collection_allowed_builtin_tools,omitempty"`
+	CollectionQCAllowedBuiltinTools []string                                     `json:"collection_qc_allowed_builtin_tools,omitempty"`
+	ResearchAllowedBuiltinTools     []string                                     `json:"research_allowed_builtin_tools,omitempty"`
+	FinalQCAllowedBuiltinTools      []string                                     `json:"final_qc_allowed_builtin_tools,omitempty"`
+	CollectionSkillDirectories      []string                                     `json:"collection_skill_directories,omitempty"`
+	CollectionSkills                []string                                     `json:"collection_skills,omitempty"`
+	CollectionDisabledSkills        []string                                     `json:"collection_disabled_skills,omitempty"`
+	CollectionBatchSize             int                                          `json:"collection_batch_size,omitempty"`
+	CollectionBatchSizeSet          bool                                         `json:"collection_batch_size_set,omitempty"`
+	MaxCollectionRounds             *int                                         `json:"max_collection_rounds,omitempty"`
+	MaxCollectionRoundsSet          bool                                         `json:"max_collection_rounds_set,omitempty"`
+	ContextWindow                   int                                          `json:"context_window,omitempty"`
+	AutoCompactTokenLimit           int                                          `json:"auto_compact_token_limit,omitempty"`
+	ReadOnlyCallCap                 int                                          `json:"read_only_call_cap,omitempty"`
+	Tolerations                     []researchspec.TolerationConfig              `json:"tolerations,omitempty"`
+	CollectionQC                    *collectionQCSnapshot                        `json:"collection_qc,omitempty"`
+	CollectionQCProvider            *providerSnapshot                            `json:"collection_qc_provider,omitempty"`
+	Starlark                        researchspec.StarlarkConfig                  `json:"starlark"`
 }
 
 type toolUseSnapshot struct {
@@ -107,11 +169,19 @@ type encodedCTYValue struct {
 }
 
 type collectionQCSnapshot struct {
-	Criteria        map[string]string        `json:"criteria,omitempty"`
-	Model           *string                  `json:"model,omitempty"`
-	ReasoningEffort *string                  `json:"reasoning_effort,omitempty"`
-	Retry           provider.RetryOverride   `json:"retry"`
-	Permission      *researchspec.Permission `json:"permission,omitempty"`
+	Criteria         map[string]string        `json:"criteria,omitempty"`
+	Model            *string                  `json:"model,omitempty"`
+	ReasoningEffort  *string                  `json:"reasoning_effort,omitempty"`
+	Retry            provider.RetryOverride   `json:"retry"`
+	Permission       *researchspec.Permission `json:"permission,omitempty"`
+	HarnessRef       config.OptionalRef       `json:"harness_ref,omitzero"`
+	ModelProviderRef config.OptionalRef       `json:"model_provider_ref,omitzero"`
+}
+
+type collectionSnapshot struct {
+	HarnessRef       config.OptionalRef `json:"harness_ref,omitzero"`
+	ModelProviderRef config.OptionalRef `json:"model_provider_ref,omitzero"`
+	Model            *string            `json:"model,omitempty"`
 }
 
 type policySnapshot struct {
@@ -142,9 +212,22 @@ type qcSnapshot struct {
 	DisabledSkills     []string                 `json:"disabled_skills,omitempty"`
 	Permission         *researchspec.Permission `json:"permission,omitempty"`
 	MaxRounds          int                      `json:"max_rounds"`
+	HarnessRef         config.OptionalRef       `json:"harness_ref,omitzero"`
+	ModelProviderRef   config.OptionalRef       `json:"model_provider_ref,omitzero"`
+	ReviseTriage       *reviseTriageSnapshot    `json:"revise_triage,omitempty"`
+}
+
+type reviseTriageSnapshot struct {
+	Model              *string            `json:"model,omitempty"`
+	ReasoningEffort    *string            `json:"reasoning_effort,omitempty"`
+	TimeoutNanoseconds int64              `json:"timeout_nanoseconds,omitempty"`
+	MaxOutputTokens    int                `json:"max_output_tokens,omitempty"`
+	ModelProviderRef   config.OptionalRef `json:"model_provider_ref,omitzero"`
 }
 
 type providerSnapshot struct {
+	Address        string                 `json:"address,omitempty"`
+	Scope          string                 `json:"scope,omitempty"`
 	Type           provider.Type          `json:"type"`
 	Endpoint       string                 `json:"endpoint"`
 	WireAPI        *provider.WireAPI      `json:"wire_api,omitempty"`
@@ -158,6 +241,17 @@ type providerSnapshot struct {
 	Retry          provider.RetryOverride `json:"retry"`
 }
 
+type moduleScopeCarrier interface {
+	ModuleScope() string
+}
+
+func planningModuleScope(planning golden.Config) string {
+	if carrier, ok := planning.(moduleScopeCarrier); ok {
+		return carrier.ModuleScope()
+	}
+	return ""
+}
+
 func EncodeResearchPlan(
 	block *researchspec.ResearchBlock,
 	planning golden.Config,
@@ -166,6 +260,7 @@ func EncodeResearchPlan(
 	if block == nil {
 		return cty.NilVal, fmt.Errorf("research block is required")
 	}
+	moduleScope := planningModuleScope(planning)
 	if expression := block.DeferredTaskExpression(); expression != "" {
 		providers, sensitive, err := snapshotAllProviders(planning)
 		if err != nil {
@@ -173,10 +268,17 @@ func EncodeResearchPlan(
 		}
 		mcpTools := BuildMCPToolRegistry(planning)
 		mcpResources := BuildMCPResourceRegistry(planning)
-		sensitive = sensitive || mcpToolRegistrySensitive(mcpTools) || mcpResourceRegistrySensitive(mcpResources)
+		harnesses := snapshotHarnesses(planning)
+		sensitive = sensitive || mcpToolRegistrySensitive(mcpTools) || mcpResourceRegistrySensitive(mcpResources) ||
+			harnessTableSensitive(HarnessSensitivity(planning)) || block.SensitiveFields()
+		projection, projectionErr := researchspec.ExtractReviseTriageProviderProjection(block.PlannedTaskValue())
+		if projectionErr != nil {
+			return cty.NilVal, projectionErr
+		}
 		encoded, err := json.Marshal(researchSnapshot{
-			Expression: expression, Providers: providers, MCPTools: mcpTools,
-			MCPResources: mcpResources,
+			Expression: expression, ModuleScope: moduleScope, Providers: providers,
+			Sandboxes: snapshotSandboxes(planning), Harnesses: harnesses,
+			MCPTools: mcpTools, MCPResources: mcpResources, ReviseTriageProjection: projection,
 		})
 		if err != nil {
 			return cty.NilVal, fmt.Errorf("encode deferred research plan: %w", err)
@@ -205,12 +307,31 @@ func EncodeResearchPlan(
 	if err != nil {
 		return cty.NilVal, err
 	}
-	providerConfig, sensitive, err := resolveProvider(config.ModelProvider, planning)
+	providers, providerSensitivity, providerSensitive, err := snapshotProviderTable(planning)
 	if err != nil {
 		return cty.NilVal, err
 	}
-	sensitive = sensitive || mcpServersSensitive(mcpServers)
+	sensitive := providerSensitive || mcpServersSensitive(mcpServers) || harnessTableSensitive(HarnessSensitivity(planning)) || block.SensitiveFields()
+	providerConfig, _, err := providerSnapshotForReference(config.ModelProvider, providers, providerSensitivity, moduleScope)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	sandboxes := snapshotSandboxes(planning)
+	harnesses := snapshotHarnesses(planning)
+	sandboxSpec, _ := lookupSandboxSpec(sandboxes, localReferenceAddress(config.SandboxRef, moduleScope))
+	harnessSpec, _ := lookupHarnessSpec(harnesses, localReferenceAddress(config.HarnessRef, moduleScope))
 	snapshot := researchSnapshot{
+		ModuleScope:                     moduleScope,
+		SensitiveAttrs:                  sensitiveResearchAttrs(block),
+		Providers:                       providers,
+		Sandbox:                         sandboxSpecPointer(sandboxSpec),
+		Harness:                         harnessSpecPointer(harnessSpec),
+		SandboxRef:                      config.SandboxRef,
+		HarnessRef:                      config.HarnessRef,
+		ModelProviderRef:                config.ModelProviderRef,
+		CollectionModelProviderRef:      config.CollectionModelProviderRef,
+		Sandboxes:                       sandboxes,
+		Harnesses:                       harnesses,
 		PhaseMode:                       config.EffectivePhaseMode(),
 		Model:                           config.Model,
 		Profile:                         config.ProfileName(),
@@ -243,7 +364,18 @@ func EncodeResearchPlan(
 		CollectionBatchSizeSet:          config.CollectionBatchSizeSet,
 		MaxCollectionRounds:             clonePointer(config.MaxCollectionRounds),
 		MaxCollectionRoundsSet:          config.MaxCollectionRoundsSet,
+		ContextWindow:                   config.ContextGovernor.ContextWindow,
+		AutoCompactTokenLimit:           config.ContextGovernor.AutoCompactTokenLimit,
+		ReadOnlyCallCap:                 config.ContextGovernor.ReadOnlyCallCap,
+		Tolerations:                     slices.Clone(config.Tolerations),
 		Starlark:                        config.Starlark,
+	}
+	if config.Collection != nil {
+		snapshot.Collection = &collectionSnapshot{
+			HarnessRef:       config.Collection.HarnessRef,
+			ModelProviderRef: config.Collection.ModelProviderRef,
+			Model:            clonePointer(config.Collection.Model),
+		}
 	}
 	var importSensitive bool
 	snapshot.Imports, importSensitive, err = snapshotImports(config.Imports)
@@ -258,7 +390,7 @@ func EncodeResearchPlan(
 	}
 	sensitive = sensitive || toolUseSensitive
 	var collectionSensitive bool
-	snapshot.CollectionProvider, collectionSensitive, err = resolveProvider(config.CollectionModelProvider, planning)
+	snapshot.CollectionProvider, collectionSensitive, err = providerSnapshotForReference(config.CollectionModelProvider, providers, providerSensitivity, moduleScope)
 	if err != nil {
 		return cty.NilVal, err
 	}
@@ -278,10 +410,29 @@ func EncodeResearchPlan(
 			DisallowedToolsSet: config.QC.DisallowedToolsSet,
 			SkillDirectories:   slices.Clone(config.QC.SkillDirectories), Skills: slices.Clone(config.QC.Skills),
 			DisabledSkills: slices.Clone(config.QC.DisabledSkills), Permission: clonePointer(config.QC.Permission),
-			MaxRounds: config.QC.MaxRounds,
+			MaxRounds:        config.QC.MaxRounds,
+			HarnessRef:       config.QC.HarnessRef,
+			ModelProviderRef: config.QC.ModelProviderRef,
+		}
+		if config.QC.ReviseTriage != nil {
+			snapshot.QC.ReviseTriage = &reviseTriageSnapshot{
+				Model:              clonePointer(config.QC.ReviseTriage.Model),
+				ReasoningEffort:    clonePointer(config.QC.ReviseTriage.ReasoningEffort),
+				TimeoutNanoseconds: int64(config.QC.ReviseTriage.Timeout),
+				MaxOutputTokens:    config.QC.ReviseTriage.MaxOutputTokens,
+				ModelProviderRef:   config.QC.ReviseTriage.ModelProviderRef,
+			}
+			var reviseTriageSensitive bool
+			snapshot.ReviseTriageProvider, reviseTriageSensitive, err = providerSnapshotForReference(
+				config.QC.ReviseTriage.ModelProvider, providers, providerSensitivity, moduleScope,
+			)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			sensitive = sensitive || reviseTriageSensitive
 		}
 		var qcSensitive bool
-		snapshot.QCProvider, qcSensitive, err = resolveProvider(config.QC.ModelProvider, planning)
+		snapshot.QCProvider, qcSensitive, err = providerSnapshotForReference(config.QC.ModelProvider, providers, providerSensitivity, moduleScope)
 		if err != nil {
 			return cty.NilVal, err
 		}
@@ -289,10 +440,12 @@ func EncodeResearchPlan(
 	}
 	if config.CollectionQC != nil {
 		snapshot.CollectionQC = &collectionQCSnapshot{
-			Model:           clonePointer(config.CollectionQC.Model),
-			ReasoningEffort: clonePointer(config.CollectionQC.ReasoningEffort),
-			Retry:           config.CollectionQC.Retry,
-			Permission:      clonePointer(config.CollectionQC.Permission),
+			Model:            clonePointer(config.CollectionQC.Model),
+			ReasoningEffort:  clonePointer(config.CollectionQC.ReasoningEffort),
+			Retry:            config.CollectionQC.Retry,
+			Permission:       clonePointer(config.CollectionQC.Permission),
+			HarnessRef:       config.CollectionQC.HarnessRef,
+			ModelProviderRef: config.CollectionQC.ModelProviderRef,
 		}
 		if !config.CollectionQC.Criteria.Type().Equals(cty.NilType) && !config.CollectionQC.Criteria.IsNull() {
 			criteria, criteriaErr := stringMap(config.CollectionQC.Criteria)
@@ -302,7 +455,7 @@ func EncodeResearchPlan(
 			snapshot.CollectionQC.Criteria = criteria
 		}
 		var collectionQCSensitive bool
-		snapshot.CollectionQCProvider, collectionQCSensitive, err = resolveProvider(config.CollectionQC.ModelProvider, planning)
+		snapshot.CollectionQCProvider, collectionQCSensitive, err = providerSnapshotForReference(config.CollectionQC.ModelProvider, providers, providerSensitivity, moduleScope)
 		if err != nil {
 			return cty.NilVal, err
 		}
@@ -323,39 +476,411 @@ func EncodeResearchPlan(
 }
 
 func DecodeResearchPlan(value cty.Value) (ResearchPlan, error) {
-	unmarked, _ := value.UnmarkDeep()
-	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() || !unmarked.Type().HasAttribute("payload") {
-		return ResearchPlan{}, fmt.Errorf("research plan snapshot is invalid")
+	snapshot, _, err := decodeResearchSnapshot(value)
+	if err != nil {
+		return ResearchPlan{}, err
 	}
-	payload := unmarked.GetAttr("payload")
-	if payload.IsNull() || !payload.IsKnown() || !payload.Type().Equals(cty.String) {
-		return ResearchPlan{}, fmt.Errorf("research plan payload is invalid")
-	}
-	var snapshot researchSnapshot
-	if err := json.Unmarshal([]byte(payload.AsString()), &snapshot); err != nil {
-		return ResearchPlan{}, fmt.Errorf("decode research plan: %w", err)
+	providerCache := make(map[string]*provider.Config)
+	restorePhaseProvider := func(snapshot *providerSnapshot) *provider.Config {
+		if snapshot == nil {
+			return nil
+		}
+		if snapshot.Address != "" {
+			key := snapshot.Scope + "\x00" + snapshot.Address
+			if existing, ok := providerCache[key]; ok {
+				return existing
+			}
+			restored := restoreProvider(snapshot)
+			providerCache[key] = restored
+			return restored
+		}
+		return restoreProvider(snapshot)
 	}
 	if snapshot.Expression != "" {
+		source := snapshot
 		return ResearchPlan{
-			Expression:   snapshot.Expression,
-			Providers:    restoreProviders(snapshot.Providers),
-			MCPTools:     snapshot.MCPTools.Clone(),
-			MCPResources: snapshot.MCPResources.Clone(),
+			Expression:           snapshot.Expression,
+			ModuleScope:          snapshot.ModuleScope,
+			SensitiveAttrs:       slices.Clone(snapshot.SensitiveAttrs),
+			Providers:            restoreProviders(snapshot.Providers),
+			RootProviders:        restoreProviders(snapshot.RootProviders),
+			RootDefaultsCatalog:  rootCatalogValue(snapshot.RootDefaultsCatalog),
+			Sandboxes:            cloneSandboxSpecs(snapshot.Sandboxes),
+			RootSandboxes:        cloneSandboxSpecs(snapshot.RootSandboxes),
+			Harnesses:            cloneHarnessSpecs(snapshot.Harnesses),
+			RootHarnesses:        cloneHarnessSpecs(snapshot.RootHarnesses),
+			MCPTools:             snapshot.MCPTools.Clone(),
+			MCPResources:         snapshot.MCPResources.Clone(),
+			ReviseTriageProvider: restorePhaseProvider(snapshot.ReviseTriageProvider),
+			source:               &source,
 		}, nil
 	}
+	configValue, err := decodeResearchConfig(snapshot)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+	source := snapshot
+	return ResearchPlan{
+		Config:               configValue,
+		SensitiveAttrs:       slices.Clone(snapshot.SensitiveAttrs),
+		ModuleScope:          snapshot.ModuleScope,
+		Provider:             restorePhaseProvider(snapshot.Provider),
+		CollectionProvider:   restorePhaseProvider(snapshot.CollectionProvider),
+		QCProvider:           restorePhaseProvider(snapshot.QCProvider),
+		ReviseTriageProvider: restorePhaseProvider(snapshot.ReviseTriageProvider),
+		CollectionQCProvider: restorePhaseProvider(snapshot.CollectionQCProvider),
+		Sandbox:              restoreSandboxSpec(snapshot.Sandbox),
+		Harness:              restoreHarnessSpec(snapshot.Harness),
+		CollectionPhase:      clonePhaseExecutionSpec(snapshot.CollectionPhase),
+		CollectionQCPhase:    clonePhaseExecutionSpec(snapshot.CollectionQCPhase),
+		QCPhase:              clonePhaseExecutionSpec(snapshot.QCPhase),
+		RootDefaultsCatalog:  rootCatalogValue(snapshot.RootDefaultsCatalog),
+		Sandboxes:            cloneSandboxSpecs(snapshot.Sandboxes),
+		RootSandboxes:        cloneSandboxSpecs(snapshot.RootSandboxes),
+		Harnesses:            cloneHarnessSpecs(snapshot.Harnesses),
+		RootHarnesses:        cloneHarnessSpecs(snapshot.RootHarnesses),
+		Providers:            restoreProviders(snapshot.Providers),
+		RootProviders:        restoreProviders(snapshot.RootProviders),
+		MCPServers:           cloneMCPServers(snapshot.MCPServers),
+		MCPTools:             snapshot.MCPTools.Clone(),
+		MCPResources:         snapshot.MCPResources.Clone(),
+		source:               &source,
+	}, nil
+}
+
+// EncodeResearchPlanValue re-encodes a planned static research node from the
+// single researchSnapshot representation while preserving per-attribute
+// sensitivity metadata and provider/catalog details.
+func EncodeResearchPlanValue(researchPlan ResearchPlan, sensitive bool) (cty.Value, error) {
+	snapshot, err := researchSnapshotForPlan(researchPlan)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	model := cty.StringVal(researchPlan.Config.Model)
+	if researchPlan.Expression != "" {
+		model = cty.StringVal("<dynamic>")
+	}
+	return encodeResearchSnapshot(snapshot, model, sensitive || len(snapshot.SensitiveAttrs) > 0)
+}
+
+func researchSnapshotForPlan(researchPlan ResearchPlan) (researchSnapshot, error) {
+	var snapshot researchSnapshot
+	if researchPlan.source != nil {
+		encoded, err := json.Marshal(researchPlan.source)
+		if err != nil {
+			return researchSnapshot{}, fmt.Errorf("clone research snapshot: %w", err)
+		}
+		if err := json.Unmarshal(encoded, &snapshot); err != nil {
+			return researchSnapshot{}, fmt.Errorf("clone research snapshot: %w", err)
+		}
+	}
+	configValue := researchPlan.Config
+	snapshot.Expression = researchPlan.Expression
+	snapshot.ModuleScope = researchPlan.ModuleScope
+	snapshot.SensitiveAttrs = slices.Clone(researchPlan.SensitiveAttrs)
+	providers, err := researchPlanProviderSnapshots(researchPlan.Providers, snapshot.Providers)
+	if err != nil {
+		return researchSnapshot{}, fmt.Errorf("research providers: %w", err)
+	}
+	snapshot.Providers = providers
+	rootProviders, err := researchPlanProviderSnapshots(researchPlan.RootProviders, snapshot.RootProviders)
+	if err != nil {
+		return researchSnapshot{}, fmt.Errorf("research root providers: %w", err)
+	}
+	snapshot.RootProviders = rootProviders
+	snapshot.Sandbox = nil
+	if researchPlan.Sandbox != nil {
+		cloned := researchPlan.Sandbox.Clone()
+		snapshot.Sandbox = &cloned
+	}
+	snapshot.Harness = nil
+	if researchPlan.Harness != nil {
+		cloned := researchPlan.Harness.Clone()
+		snapshot.Harness = &cloned
+	}
+	snapshot.CollectionPhase = clonePhaseExecutionSpec(researchPlan.CollectionPhase)
+	snapshot.CollectionQCPhase = clonePhaseExecutionSpec(researchPlan.CollectionQCPhase)
+	snapshot.QCPhase = clonePhaseExecutionSpec(researchPlan.QCPhase)
+	snapshot.SandboxRef = configValue.SandboxRef
+	snapshot.HarnessRef = configValue.HarnessRef
+	snapshot.ModelProviderRef = configValue.ModelProviderRef
+	snapshot.CollectionModelProviderRef = configValue.CollectionModelProviderRef
+	catalog := cloneRootCatalog(researchPlan.RootDefaultsCatalog)
+	snapshot.RootDefaultsCatalog = &catalog
+	snapshot.Sandboxes = cloneSandboxSpecs(researchPlan.Sandboxes)
+	snapshot.RootSandboxes = cloneSandboxSpecs(researchPlan.RootSandboxes)
+	snapshot.Harnesses = cloneHarnessSpecs(researchPlan.Harnesses)
+	snapshot.RootHarnesses = cloneHarnessSpecs(researchPlan.RootHarnesses)
+	snapshot.PhaseMode = configValue.EffectivePhaseMode()
+	snapshot.Model = configValue.Model
+	snapshot.Profile = configValue.ProfileName()
+	snapshot.ReasoningEffort = clonePointer(configValue.ReasoningEffort)
+	snapshot.SystemPrompt = configValue.SystemPrompt
+	snapshot.FinalQCStrictness = configValue.FinalQCStrictness
+	snapshot.Prompt = clonePointer(configValue.Prompt)
+	snapshot.MaxProtocolAttempts = configValue.MaxProtocolAttempts
+	snapshot.TimeoutNanoseconds = durationNanoseconds(configValue.Timeout)
+	snapshot.Retry = configValue.Retry
+	snapshot.Policy = snapshotPolicy(configValue.Policy)
+	snapshot.Artifacts = slices.Clone(configValue.Artifacts)
+	imports, _, err := snapshotImports(configValue.Imports)
+	if err != nil {
+		return researchSnapshot{}, err
+	}
+	snapshot.Imports = imports
+	toolUses, _, err := snapshotToolUses(configValue.ToolUses)
+	if err != nil {
+		return researchSnapshot{}, err
+	}
+	snapshot.ToolUses = toolUses
+	snapshot.TerminateToolID = clonePointer(configValue.TerminateToolID)
+	snapshot.TerminateToolIDSet = configValue.TerminateToolIDSet
+	snapshot.CollectionToolIDs = slices.Clone(configValue.CollectionToolIDs)
+	snapshot.CollectionMCPToolIDs = slices.Clone(configValue.CollectionMCPToolIDs)
+	snapshot.CollectionMCPResourceIDs = slices.Clone(configValue.CollectionMCPResourceIDs)
+	snapshot.MCPServers = cloneMCPServers(researchPlan.MCPServers)
+	snapshot.MCPTools = researchPlan.MCPTools.Clone()
+	snapshot.MCPResources = researchPlan.MCPResources.Clone()
+	snapshot.CollectionAllowedBuiltinTools = slices.Clone(configValue.CollectionAllowedBuiltinTools)
+	snapshot.CollectionQCAllowedBuiltinTools = slices.Clone(configValue.CollectionQCAllowedBuiltinTools)
+	snapshot.ResearchAllowedBuiltinTools = slices.Clone(configValue.ResearchAllowedBuiltinTools)
+	snapshot.FinalQCAllowedBuiltinTools = slices.Clone(configValue.FinalQCAllowedBuiltinTools)
+	snapshot.CollectionSkillDirectories = slices.Clone(configValue.CollectionSkillDirectories)
+	snapshot.CollectionSkills = slices.Clone(configValue.CollectionSkills)
+	snapshot.CollectionDisabledSkills = slices.Clone(configValue.CollectionDisabledSkills)
+	snapshot.CollectionBatchSize = configValue.CollectionBatchSize
+	snapshot.CollectionBatchSizeSet = configValue.CollectionBatchSizeSet
+	snapshot.MaxCollectionRounds = clonePointer(configValue.MaxCollectionRounds)
+	snapshot.MaxCollectionRoundsSet = configValue.MaxCollectionRoundsSet
+	snapshot.ContextWindow = configValue.ContextGovernor.ContextWindow
+	snapshot.AutoCompactTokenLimit = configValue.ContextGovernor.AutoCompactTokenLimit
+	snapshot.ReadOnlyCallCap = configValue.ContextGovernor.ReadOnlyCallCap
+	snapshot.Tolerations = slices.Clone(configValue.Tolerations)
+	snapshot.Starlark = configValue.Starlark
+	snapshot.Collection = nil
+	if configValue.Collection != nil {
+		snapshot.Collection = &collectionSnapshot{
+			HarnessRef:       configValue.Collection.HarnessRef,
+			ModelProviderRef: configValue.Collection.ModelProviderRef,
+			Model:            clonePointer(configValue.Collection.Model),
+		}
+	}
+	phaseProviders := []struct {
+		name     string
+		config   *provider.Config
+		existing *providerSnapshot
+		target   **providerSnapshot
+	}{
+		{"collection", researchPlan.CollectionProvider, snapshot.CollectionProvider, &snapshot.CollectionProvider},
+		{"research", researchPlan.Provider, snapshot.Provider, &snapshot.Provider},
+		{"qc", researchPlan.QCProvider, snapshot.QCProvider, &snapshot.QCProvider},
+		{"revise_triage", researchPlan.ReviseTriageProvider, snapshot.ReviseTriageProvider, &snapshot.ReviseTriageProvider},
+		{"collection_qc", researchPlan.CollectionQCProvider, snapshot.CollectionQCProvider, &snapshot.CollectionQCProvider},
+	}
+	for _, phaseProvider := range phaseProviders {
+		phaseSnapshot, snapshotErr := researchPlanPhaseProviderSnapshot(phaseProvider.config, phaseProvider.existing)
+		if snapshotErr != nil {
+			return researchSnapshot{}, fmt.Errorf("research %s provider: %w", phaseProvider.name, snapshotErr)
+		}
+		*phaseProvider.target = phaseSnapshot
+	}
+	snapshot.QC = nil
+	if configValue.QC != nil {
+		criteria, criteriaErr := stringMap(configValue.QC.Criteria)
+		if criteriaErr != nil {
+			return researchSnapshot{}, criteriaErr
+		}
+		snapshot.QC = &qcSnapshot{
+			Criteria: criteria, Model: clonePointer(configValue.QC.Model),
+			ReasoningEffort: clonePointer(configValue.QC.ReasoningEffort), Retry: configValue.QC.Retry,
+			ToolIDs: slices.Clone(configValue.QC.ToolIDs), ToolCallQuota: maps.Clone(configValue.QC.ToolCallQuota),
+			AllowedTools: slices.Clone(configValue.QC.AllowedTools), AllowedToolsSet: configValue.QC.AllowedTools != nil,
+			DisallowedTools: slices.Clone(configValue.QC.DisallowedTools), DisallowedToolsSet: configValue.QC.DisallowedToolsSet,
+			SkillDirectories: slices.Clone(configValue.QC.SkillDirectories), Skills: slices.Clone(configValue.QC.Skills),
+			DisabledSkills: slices.Clone(configValue.QC.DisabledSkills), Permission: clonePointer(configValue.QC.Permission),
+			MaxRounds: configValue.QC.MaxRounds, HarnessRef: configValue.QC.HarnessRef, ModelProviderRef: configValue.QC.ModelProviderRef,
+		}
+		if configValue.QC.ReviseTriage != nil {
+			snapshot.QC.ReviseTriage = &reviseTriageSnapshot{
+				Model:              clonePointer(configValue.QC.ReviseTriage.Model),
+				ReasoningEffort:    clonePointer(configValue.QC.ReviseTriage.ReasoningEffort),
+				TimeoutNanoseconds: int64(configValue.QC.ReviseTriage.Timeout),
+				MaxOutputTokens:    configValue.QC.ReviseTriage.MaxOutputTokens,
+				ModelProviderRef:   configValue.QC.ReviseTriage.ModelProviderRef,
+			}
+		}
+	}
+	snapshot.CollectionQC = nil
+	if configValue.CollectionQC != nil {
+		snapshot.CollectionQC = &collectionQCSnapshot{
+			Model:           clonePointer(configValue.CollectionQC.Model),
+			ReasoningEffort: clonePointer(configValue.CollectionQC.ReasoningEffort),
+			Retry:           configValue.CollectionQC.Retry, Permission: clonePointer(configValue.CollectionQC.Permission),
+			HarnessRef: configValue.CollectionQC.HarnessRef, ModelProviderRef: configValue.CollectionQC.ModelProviderRef,
+		}
+		if !configValue.CollectionQC.Criteria.Type().Equals(cty.NilType) && !configValue.CollectionQC.Criteria.IsNull() {
+			criteria, criteriaErr := stringMap(configValue.CollectionQC.Criteria)
+			if criteriaErr != nil {
+				return researchSnapshot{}, criteriaErr
+			}
+			snapshot.CollectionQC.Criteria = criteria
+		}
+	}
+	return snapshot, nil
+}
+
+func researchPlanProviderSnapshots(
+	providers map[string]*provider.Config,
+	existing map[string]*providerSnapshot,
+) (map[string]*providerSnapshot, error) {
+	if len(providers) == 0 {
+		return nil, nil
+	}
+	result := make(map[string]*providerSnapshot, len(providers))
+	for address, configValue := range providers {
+		if configValue == nil {
+			continue
+		}
+		snapshot, _, err := snapshotProviderConfig(*configValue)
+		if err != nil {
+			return nil, fmt.Errorf("provider %q: %w", address, err)
+		}
+		if previous, ok := existing[address]; ok && previous != nil {
+			snapshot.Address = previous.Address
+			snapshot.Scope = previous.Scope
+		}
+		if snapshot.Address == "" {
+			snapshot.Address = address
+		}
+		result[address] = snapshot
+	}
+	return result, nil
+}
+
+func researchPlanPhaseProviderSnapshot(
+	configValue *provider.Config,
+	existing *providerSnapshot,
+) (*providerSnapshot, error) {
+	if configValue == nil {
+		return nil, nil
+	}
+	snapshot, _, err := snapshotProviderConfig(*configValue)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		snapshot.Address = existing.Address
+		snapshot.Scope = existing.Scope
+	}
+	return snapshot, nil
+}
+
+func sensitiveResearchAttrs(block *researchspec.ResearchBlock) []string {
+	if block == nil {
+		return nil
+	}
+	names := make(map[string]struct{})
+	blockValue := reflect.ValueOf(block)
+	if blockValue.IsValid() && blockValue.Kind() == reflect.Pointer && !blockValue.IsNil() {
+		blockValue = blockValue.Elem()
+		blockType := blockValue.Type()
+		for index := 0; index < blockValue.NumField(); index++ {
+			field := blockType.Field(index)
+			tag, ok := field.Tag.Lookup("hcl")
+			if !ok {
+				continue
+			}
+			name, _, _ := strings.Cut(tag, ",")
+			if name == "" {
+				continue
+			}
+			if goValueHasSensitiveMark(blockValue.Field(index)) {
+				names[name] = struct{}{}
+			}
+		}
+	}
+	if hclBlock := block.HclBlock(); hclBlock != nil && hclBlock.Body != nil {
+		if context := block.EvalContext(); context != nil {
+			for name, attribute := range hclBlock.Attributes() {
+				if golden.MetaAttributeNames.Contains(name) {
+					continue
+				}
+				value, diagnostics := attribute.Expr.Value(context)
+				if !diagnostics.HasErrors() && corespec.IsSensitive(value) {
+					names[name] = struct{}{}
+				}
+			}
+		}
+	}
+	namesList := make([]string, 0, len(names))
+	for name := range names {
+		namesList = append(namesList, name)
+	}
+	slices.Sort(namesList)
+	return namesList
+}
+
+func goValueHasSensitiveMark(value reflect.Value) bool {
+	if !value.IsValid() {
+		return false
+	}
+	if value.Type() == reflect.TypeFor[cty.Value]() {
+		ctyValue, ok := reflect.TypeAssert[cty.Value](value)
+		return ok && corespec.IsSensitive(ctyValue)
+	}
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if value.IsNil() {
+			return false
+		}
+		return goValueHasSensitiveMark(value.Elem())
+	case reflect.Struct:
+		for index := 0; index < value.NumField(); index++ {
+			field := value.Type().Field(index)
+			if !field.IsExported() {
+				continue
+			}
+			if goValueHasSensitiveMark(value.Field(index)) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for index := 0; index < value.Len(); index++ {
+			if goValueHasSensitiveMark(value.Index(index)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		iterator := value.MapRange()
+		for iterator.Next() {
+			if goValueHasSensitiveMark(iterator.Value()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func decodeResearchConfig(snapshot researchSnapshot) (researchspec.Config, error) {
 	configValue := researchspec.Config{
 		PhaseMode: snapshot.PhaseMode,
 		Model:     snapshot.Model, Profile: snapshot.Profile, ReasoningEffort: clonePointer(snapshot.ReasoningEffort),
 		SystemPrompt: snapshot.SystemPrompt, FinalQCStrictness: snapshot.FinalQCStrictness, Prompt: clonePointer(snapshot.Prompt),
 		MaxProtocolAttempts: snapshot.MaxProtocolAttempts, Timeout: nanosecondsDuration(snapshot.TimeoutNanoseconds),
 		Retry: snapshot.Retry, Policy: restorePolicy(snapshot.Policy),
-		Artifacts:                       slices.Clone(snapshot.Artifacts),
-		TerminateToolID:                 clonePointer(snapshot.TerminateToolID),
-		TerminateToolIDSet:              snapshot.TerminateToolIDSet,
-		CollectionBatchSize:             researchspec.DefaultCollectionBatchSize,
-		CollectionBatchSizeSet:          snapshot.CollectionBatchSizeSet,
-		MaxCollectionRounds:             restoreMaxCollectionRounds(snapshot.MaxCollectionRounds),
-		MaxCollectionRoundsSet:          snapshot.MaxCollectionRoundsSet,
+		Artifacts:              slices.Clone(snapshot.Artifacts),
+		TerminateToolID:        clonePointer(snapshot.TerminateToolID),
+		TerminateToolIDSet:     snapshot.TerminateToolIDSet,
+		CollectionBatchSize:    researchspec.DefaultCollectionBatchSize,
+		CollectionBatchSizeSet: snapshot.CollectionBatchSizeSet,
+		MaxCollectionRounds:    restoreMaxCollectionRounds(snapshot.MaxCollectionRounds),
+		MaxCollectionRoundsSet: snapshot.MaxCollectionRoundsSet,
+		ContextGovernor: researchspec.ContextGovernorConfig{
+			ContextWindow:         snapshot.ContextWindow,
+			AutoCompactTokenLimit: snapshot.AutoCompactTokenLimit,
+			ReadOnlyCallCap:       snapshot.ReadOnlyCallCap,
+		},
+		Tolerations:                     slices.Clone(snapshot.Tolerations),
 		CollectionToolIDs:               slices.Clone(snapshot.CollectionToolIDs),
 		CollectionMCPToolIDs:            slices.Clone(snapshot.CollectionMCPToolIDs),
 		CollectionMCPResourceIDs:        slices.Clone(snapshot.CollectionMCPResourceIDs),
@@ -367,15 +892,26 @@ func DecodeResearchPlan(value cty.Value) (ResearchPlan, error) {
 		CollectionSkills:                slices.Clone(snapshot.CollectionSkills),
 		CollectionDisabledSkills:        slices.Clone(snapshot.CollectionDisabledSkills),
 		Starlark:                        snapshot.Starlark,
+		SandboxRef:                      snapshot.SandboxRef,
+		HarnessRef:                      snapshot.HarnessRef,
+		ModelProviderRef:                snapshot.ModelProviderRef,
+		CollectionModelProviderRef:      snapshot.CollectionModelProviderRef,
+	}
+	if snapshot.Collection != nil {
+		configValue.Collection = &researchspec.CollectionConfig{
+			HarnessRef:       snapshot.Collection.HarnessRef,
+			ModelProviderRef: snapshot.Collection.ModelProviderRef,
+			Model:            clonePointer(snapshot.Collection.Model),
+		}
 	}
 	toolUses, err := restoreToolUses(snapshot.ToolUses)
 	if err != nil {
-		return ResearchPlan{}, err
+		return researchspec.Config{}, err
 	}
 	configValue.ToolUses = toolUses
 	imports, err := restoreImports(snapshot.Imports)
 	if err != nil {
-		return ResearchPlan{}, err
+		return researchspec.Config{}, err
 	}
 	configValue.Imports = imports
 	if snapshot.CollectionBatchSize > 0 {
@@ -395,6 +931,16 @@ func DecodeResearchPlan(value cty.Value) (ResearchPlan, error) {
 			DisallowedToolsSet: snapshot.QC.DisallowedToolsSet,
 			Skills:             slices.Clone(snapshot.QC.Skills), DisabledSkills: slices.Clone(snapshot.QC.DisabledSkills),
 			Permission: clonePointer(snapshot.QC.Permission), MaxRounds: snapshot.QC.MaxRounds,
+			HarnessRef: snapshot.QC.HarnessRef, ModelProviderRef: snapshot.QC.ModelProviderRef,
+		}
+		if snapshot.QC.ReviseTriage != nil {
+			configValue.QC.ReviseTriage = &researchspec.ReviseTriageConfig{
+				Model:            clonePointer(snapshot.QC.ReviseTriage.Model),
+				ReasoningEffort:  clonePointer(snapshot.QC.ReviseTriage.ReasoningEffort),
+				Timeout:          time.Duration(snapshot.QC.ReviseTriage.TimeoutNanoseconds),
+				MaxOutputTokens:  snapshot.QC.ReviseTriage.MaxOutputTokens,
+				ModelProviderRef: snapshot.QC.ReviseTriage.ModelProviderRef,
+			}
 		}
 	}
 	if snapshot.CollectionQC != nil {
@@ -406,17 +952,10 @@ func DecodeResearchPlan(value cty.Value) (ResearchPlan, error) {
 			Criteria: criteria, Model: clonePointer(snapshot.CollectionQC.Model),
 			ReasoningEffort: clonePointer(snapshot.CollectionQC.ReasoningEffort),
 			Retry:           snapshot.CollectionQC.Retry, Permission: clonePointer(snapshot.CollectionQC.Permission),
+			HarnessRef: snapshot.CollectionQC.HarnessRef, ModelProviderRef: snapshot.CollectionQC.ModelProviderRef,
 		}
 	}
-	return ResearchPlan{
-		Config: configValue, Provider: restoreProvider(snapshot.Provider),
-		CollectionProvider:   restoreProvider(snapshot.CollectionProvider),
-		QCProvider:           restoreProvider(snapshot.QCProvider),
-		CollectionQCProvider: restoreProvider(snapshot.CollectionQCProvider),
-		MCPServers:           cloneMCPServers(snapshot.MCPServers),
-		MCPTools:             snapshot.MCPTools.Clone(),
-		MCPResources:         snapshot.MCPResources.Clone(),
-	}, nil
+	return configValue, nil
 }
 
 func BuildMCPToolRegistry(planning golden.Config) mcp.ToolRegistry {
@@ -666,32 +1205,916 @@ func (p ResearchPlan) Resolve(config researchspec.Config) (ResearchPlan, error) 
 	if p.Expression == "" {
 		return p, nil
 	}
-	resolved, err := (DynamicResearchPlan{Providers: p.Providers, MCPTools: p.MCPTools, MCPResources: p.MCPResources}).Resolve(config)
+	resolved, err := (DynamicResearchPlan{
+		ModuleScope:         p.ModuleScope,
+		Providers:           p.Providers,
+		RootProviders:       p.RootProviders,
+		RootDefaultsCatalog: p.RootDefaultsCatalog,
+		Sandboxes:           p.Sandboxes,
+		RootSandboxes:       p.RootSandboxes,
+		Harnesses:           p.Harnesses,
+		RootHarnesses:       p.RootHarnesses,
+		MCPTools:            p.MCPTools,
+		MCPResources:        p.MCPResources,
+	}).Resolve(config)
 	if err != nil {
 		return ResearchPlan{}, err
 	}
-	return ResearchPlan{
-		Config: resolved.Config, Provider: resolved.Provider, CollectionProvider: resolved.CollectionProvider,
-		QCProvider:           resolved.QCProvider,
-		CollectionQCProvider: resolved.CollectionQCProvider,
-		MCPServers:           cloneMCPServers(resolved.MCPServers),
-		MCPTools:             resolved.MCPTools.Clone(),
-		MCPResources:         resolved.MCPResources.Clone(),
-	}, nil
+	result := p
+	result.Config = resolved.Config
+	result.ModuleScope = resolved.ModuleScope
+	result.Provider = resolved.Provider
+	result.CollectionProvider = resolved.CollectionProvider
+	result.QCProvider = resolved.QCProvider
+	result.ReviseTriageProvider = resolved.ReviseTriageProvider
+	result.CollectionQCProvider = resolved.CollectionQCProvider
+	result.Sandbox = resolved.Sandbox
+	result.Harness = resolved.Harness
+	result.CollectionPhase = resolved.CollectionPhase
+	result.CollectionQCPhase = resolved.CollectionQCPhase
+	result.QCPhase = resolved.QCPhase
+	result.RootDefaultsCatalog = resolved.RootDefaultsCatalog
+	result.Sandboxes = resolved.Sandboxes
+	result.RootSandboxes = resolved.RootSandboxes
+	result.Harnesses = resolved.Harnesses
+	result.RootHarnesses = resolved.RootHarnesses
+	result.RootProviders = resolved.RootProviders
+	result.MCPServers = cloneMCPServers(resolved.MCPServers)
+	result.MCPTools = resolved.MCPTools.Clone()
+	result.MCPResources = resolved.MCPResources.Clone()
+	return result, nil
 }
 
-func resolveProvider(value cty.Value, planning golden.Config) (*providerSnapshot, bool, error) {
+func snapshotProviderTable(planning golden.Config) (map[string]*providerSnapshot, map[string]bool, bool, error) {
+	providers := make(map[string]*providerSnapshot)
+	sensitive := make(map[string]bool)
+	anySensitive := false
+	for _, block := range golden.Blocks[*provider.ModelProviderBlock](planning) {
+		snapshot, blockSensitive, err := snapshotProviderConfig(block.ProviderConfig())
+		if err != nil {
+			return nil, nil, false, err
+		}
+		address := block.Address()
+		providers[address] = snapshot
+		sensitive[address] = blockSensitive
+		anySensitive = anySensitive || blockSensitive
+	}
+	return providers, sensitive, anySensitive, nil
+}
+
+func providerSnapshotForReference(
+	value cty.Value,
+	providers map[string]*providerSnapshot,
+	sensitive map[string]bool,
+	moduleScope string,
+) (*providerSnapshot, bool, error) {
 	address, ok, err := referenceAddress(value)
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	for _, block := range golden.Blocks[*provider.ModelProviderBlock](planning) {
-		if block.Address() != address {
+	if scope := referenceScope(value); scope != "" && scope != moduleScope {
+		return nil, false, nil
+	}
+	snapshot, exists := providers[address]
+	if !exists {
+		return nil, false, nil
+	}
+	return snapshot, sensitive[address], nil
+}
+
+func snapshotSandboxes(planning golden.Config) map[string]sandbox.Spec {
+	result := make(map[string]sandbox.Spec)
+	for _, block := range golden.Blocks[*sandbox.SandboxBlock](planning) {
+		spec := block.SandboxSpec()
+		result[spec.Address] = spec
+	}
+	return result
+}
+
+func snapshotHarnesses(planning golden.Config) map[string]harness.Spec {
+	result := make(map[string]harness.Spec)
+	for _, block := range golden.Blocks[*harness.HarnessBlock](planning) {
+		spec := block.HarnessSpec()
+		result[spec.Address] = spec
+	}
+	return result
+}
+
+// HarnessSensitivity reports which harness blocks carry marked options or
+// environment references before their cty values are converted to plain JSON.
+func HarnessSensitivity(planning golden.Config) map[string]bool {
+	result := make(map[string]bool)
+	for _, block := range golden.Blocks[*harness.HarnessBlock](planning) {
+		if ctyValueSensitive(block.Options) || ctyValueSensitive(block.EnvRefs) {
+			result[block.Address()] = true
+		}
+	}
+	return result
+}
+
+func harnessTableSensitive(values map[string]bool) bool {
+	for _, sensitive := range values {
+		if sensitive {
+			return true
+		}
+	}
+	return false
+}
+
+func ctyValueSensitive(value cty.Value) bool {
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return false
+	}
+	return corespec.IsSensitive(value)
+}
+
+func mergeProviderSnapshots(
+	local map[string]*providerSnapshot,
+	root map[string]*provider.Config,
+) (map[string]*providerSnapshot, bool, error) {
+	rootSnapshots, sensitive, err := snapshotProviderConfigs(root, bindingScopeRoot)
+	if err != nil {
+		return nil, false, err
+	}
+	result := make(map[string]*providerSnapshot, len(rootSnapshots)+len(local))
+	maps.Copy(result, rootSnapshots)
+	for address, snapshot := range local {
+		result[address] = snapshot
+		sensitive = sensitive || providerSnapshotSensitive(snapshot)
+	}
+	return result, sensitive, nil
+}
+
+func snapshotProviderConfigs(
+	configs map[string]*provider.Config,
+	scope string,
+) (map[string]*providerSnapshot, bool, error) {
+	result := make(map[string]*providerSnapshot, len(configs))
+	sensitive := false
+	for address, configValue := range configs {
+		if configValue == nil {
 			continue
 		}
-		return snapshotProviderConfig(block.ProviderConfig())
+		snapshot, blockSensitive, err := snapshotProviderConfig(*configValue)
+		if err != nil {
+			return nil, false, err
+		}
+		snapshot.Address = address
+		snapshot.Scope = scope
+		result[address] = snapshot
+		sensitive = sensitive || blockSensitive
 	}
-	return nil, false, fmt.Errorf("model provider %q was not planned", address)
+	return result, sensitive, nil
+}
+
+func rootExecutionTables(root RootExecutionSnapshot) (map[string]*provider.Config, map[string]sandbox.Spec, map[string]harness.Spec) {
+	providers := make(map[string]*provider.Config, len(root.Providers))
+	for address, configValue := range root.Providers {
+		if configValue != nil {
+			providers[address] = configValue
+		}
+	}
+	sandboxes := cloneSandboxSpecs(root.Sandboxes)
+	if _, ok := sandboxes[config.ImplicitHostSandboxAddress]; !ok {
+		sandboxes[config.ImplicitHostSandboxAddress] = sandbox.ImplicitHostSandboxSpec()
+	}
+	harnesses := cloneHarnessSpecs(root.Harnesses)
+	if _, ok := harnesses[config.ImplicitCopilotAddress]; !ok {
+		harnesses[config.ImplicitCopilotAddress] = harness.ImplicitCopilotHarnessSpec()
+	}
+	return providers, sandboxes, harnesses
+}
+
+func providerSnapshotForResolved(
+	configValue *provider.Config,
+	local, root map[string]*provider.Config,
+) (*providerSnapshot, bool, error) {
+	if configValue == nil {
+		return nil, false, nil
+	}
+	snapshot, blockSensitive, err := snapshotProviderConfig(*configValue)
+	if err != nil {
+		return nil, false, err
+	}
+	snapshot.Address, snapshot.Scope = providerBindingIdentity(configValue, local, root)
+	return snapshot, blockSensitive, nil
+}
+
+func providerBindingIdentity(
+	configValue *provider.Config,
+	local, root map[string]*provider.Config,
+) (string, string) {
+	for address, candidate := range local {
+		if candidate == configValue {
+			return address, bindingScopeLocal
+		}
+	}
+	for address, candidate := range root {
+		if candidate == configValue {
+			return address, bindingScopeRoot
+		}
+	}
+	return "", ""
+}
+
+func providerSnapshotSensitive(snapshot *providerSnapshot) bool {
+	return snapshot != nil && (snapshot.APIKey != nil || snapshot.BearerToken != nil)
+}
+
+func mergeSandboxSpecs(root, local map[string]sandbox.Spec) map[string]sandbox.Spec {
+	result := cloneSandboxSpecs(root)
+	for address, spec := range local {
+		result[address] = spec.Clone()
+	}
+	return result
+}
+
+func mergeHarnessSpecs(root, local map[string]harness.Spec) map[string]harness.Spec {
+	result := cloneHarnessSpecs(root)
+	for address, spec := range local {
+		result[address] = spec.Clone()
+	}
+	return result
+}
+
+func lookupSandboxSpec(specs map[string]sandbox.Spec, address string) (sandbox.Spec, bool) {
+	if address == "" {
+		return sandbox.Spec{}, false
+	}
+	if spec, ok := specs[address]; ok {
+		return spec.Clone(), true
+	}
+	if address == config.ImplicitHostSandboxAddress {
+		return sandbox.ImplicitHostSandboxSpec(), true
+	}
+	return sandbox.Spec{}, false
+}
+
+func lookupHarnessSpec(specs map[string]harness.Spec, address string) (harness.Spec, bool) {
+	if address == "" {
+		return harness.Spec{}, false
+	}
+	if spec, ok := specs[address]; ok {
+		return spec.Clone(), true
+	}
+	if address == config.ImplicitCopilotAddress {
+		return harness.ImplicitCopilotHarnessSpec(), true
+	}
+	return harness.Spec{}, false
+}
+
+func cloneSandboxSpecs(specs map[string]sandbox.Spec) map[string]sandbox.Spec {
+	result := make(map[string]sandbox.Spec, len(specs))
+	for address, spec := range specs {
+		result[address] = spec.Clone()
+	}
+	return result
+}
+
+func cloneHarnessSpecs(specs map[string]harness.Spec) map[string]harness.Spec {
+	result := make(map[string]harness.Spec, len(specs))
+	for address, spec := range specs {
+		result[address] = spec.Clone()
+	}
+	return result
+}
+
+func sandboxSpecPointer(spec sandbox.Spec) *sandbox.Spec {
+	if spec.Address == "" {
+		return nil
+	}
+	cloned := spec.Clone()
+	return &cloned
+}
+
+func harnessSpecPointer(spec harness.Spec) *harness.Spec {
+	if spec.Address == "" {
+		return nil
+	}
+	cloned := spec.Clone()
+	return &cloned
+}
+
+func restoreSandboxSpec(spec *sandbox.Spec) *sandbox.Spec {
+	if spec == nil {
+		return nil
+	}
+	cloned := spec.Clone()
+	return &cloned
+}
+
+func restoreHarnessSpec(spec *harness.Spec) *harness.Spec {
+	if spec == nil {
+		return nil
+	}
+	cloned := spec.Clone()
+	return &cloned
+}
+
+func clonePhaseExecutionSpec(spec *PhaseExecutionSpec) *PhaseExecutionSpec {
+	if spec == nil {
+		return nil
+	}
+	cloned := *spec
+	cloned.Harness = restoreHarnessSpec(spec.Harness)
+	return &cloned
+}
+
+func cloneRootCatalog(catalog config.RootDefaultsCatalog) config.RootDefaultsCatalog {
+	return config.RootDefaultsCatalog{
+		HarnessAddrs:  slices.Clone(catalog.HarnessAddrs),
+		SandboxAddrs:  slices.Clone(catalog.SandboxAddrs),
+		ProviderAddrs: slices.Clone(catalog.ProviderAddrs),
+	}
+}
+
+func rootCatalogValue(catalog *config.RootDefaultsCatalog) config.RootDefaultsCatalog {
+	if catalog == nil {
+		return config.RootDefaultsCatalog{}
+	}
+	return cloneRootCatalog(*catalog)
+}
+
+func effectiveExecutionRef(value cty.Value, ref config.OptionalRef) config.OptionalRef {
+	if ref.State != config.RefUnset {
+		return ref
+	}
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return config.OptionalRef{State: config.RefUnset}
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return config.OptionalRef{State: config.RefExplicitNull}
+	}
+	if address, ok, err := referenceAddress(value); err == nil && ok {
+		return config.OptionalRef{State: config.RefAddress, Address: address, Scope: referenceScope(value)}
+	}
+	return config.OptionalRef{State: config.RefUnset}
+}
+
+func referenceScope(value cty.Value) string {
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return ""
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() || !unmarked.Type().HasAttribute("scope") {
+		return ""
+	}
+	field := unmarked.GetAttr("scope")
+	if !field.IsKnown() || field.IsNull() || !field.Type().Equals(cty.String) {
+		return ""
+	}
+	return field.AsString()
+}
+
+func localReferenceAddress(ref config.OptionalRef, moduleScope string) string {
+	if ref.State != config.RefAddress {
+		return ""
+	}
+	if ref.Scope != "" && ref.Scope != moduleScope {
+		return ""
+	}
+	return ref.Address
+}
+
+const (
+	bindingScopeRoot  = config.RootModuleScope
+	bindingScopeLocal = "local"
+)
+
+type providerBinding struct {
+	config  *provider.Config
+	address string
+	scope   string
+}
+
+type harnessBinding struct {
+	spec    harness.Spec
+	address string
+	scope   string
+}
+
+func lookupProviderByScope(
+	providers, rootProviders map[string]*provider.Config,
+	address, scope, moduleScope string,
+) (providerBinding, bool) {
+	if address == "" {
+		return providerBinding{}, true
+	}
+	switch scope {
+	case config.RootModuleScope:
+		if configValue, ok := rootProviders[address]; ok && configValue != nil {
+			return providerBinding{config: configValue, address: address, scope: scope}, true
+		}
+		if len(rootProviders) == 0 {
+			if configValue, ok := providers[address]; ok && configValue != nil {
+				return providerBinding{config: configValue, address: address, scope: scope}, true
+			}
+		}
+		return providerBinding{}, false
+	case "", moduleScope:
+		if configValue, ok := providers[address]; ok && configValue != nil {
+			return providerBinding{config: configValue, address: address, scope: scope}, true
+		}
+		return providerBinding{}, false
+	default:
+		return providerBinding{}, false
+	}
+}
+
+func lookupSandboxByScope(
+	sandboxes, rootSandboxes map[string]sandbox.Spec,
+	address, scope, moduleScope string,
+) (sandbox.Spec, bool) {
+	if address == "" {
+		return sandbox.Spec{}, false
+	}
+	switch scope {
+	case config.RootModuleScope:
+		if spec, ok := lookupSandboxSpec(rootSandboxes, address); ok {
+			return spec, true
+		}
+		if len(rootSandboxes) == 0 {
+			return lookupSandboxSpec(sandboxes, address)
+		}
+		return sandbox.Spec{}, false
+	case "", moduleScope:
+		return lookupSandboxSpec(sandboxes, address)
+	default:
+		return sandbox.Spec{}, false
+	}
+}
+
+func lookupHarnessByScope(
+	harnesses, rootHarnesses map[string]harness.Spec,
+	address, scope, moduleScope string,
+) (harness.Spec, bool) {
+	if address == "" {
+		return harness.Spec{}, false
+	}
+	switch scope {
+	case config.RootModuleScope:
+		if spec, ok := lookupHarnessSpec(rootHarnesses, address); ok {
+			return spec, true
+		}
+		if len(rootHarnesses) == 0 {
+			return lookupHarnessSpec(harnesses, address)
+		}
+		return harness.Spec{}, false
+	case "", moduleScope:
+		return lookupHarnessSpec(harnesses, address)
+	default:
+		return harness.Spec{}, false
+	}
+}
+
+func resolveParentScope(ref config.OptionalRef) string {
+	if ref.State == config.RefUnset {
+		return config.RootModuleScope
+	}
+	return ref.Scope
+}
+
+func resolvePhaseHarness(
+	phase string,
+	override config.OptionalRef,
+	parent harnessBinding,
+	harnesses, rootHarnesses map[string]harness.Spec,
+	moduleScope string,
+) (harnessBinding, error) {
+	switch override.State {
+	case config.RefUnset:
+		return parent, nil
+	case config.RefExplicitNull:
+		return harnessBinding{}, nil
+	case config.RefAddress:
+		spec, ok := lookupHarnessByScope(harnesses, rootHarnesses, override.Address, override.Scope, moduleScope)
+		if !ok {
+			return harnessBinding{}, fmt.Errorf("%s harness %q was not planned", phase, override.Address)
+		}
+		return harnessBinding{spec: spec, address: override.Address, scope: override.Scope}, nil
+	default:
+		return harnessBinding{}, fmt.Errorf("%s harness reference has unsupported state %q", phase, override.State)
+	}
+}
+
+func resolvePhaseProviderBinding(
+	phase string,
+	override config.OptionalRef,
+	address string,
+	parent providerBinding,
+	providers, rootProviders map[string]*provider.Config,
+	moduleScope string,
+) (providerBinding, error) {
+	switch override.State {
+	case config.RefExplicitNull:
+		return providerBinding{}, nil
+	case config.RefUnset:
+		return parent, nil
+	case config.RefAddress:
+		binding, ok := lookupProviderByScope(providers, rootProviders, address, override.Scope, moduleScope)
+		if address != "" && !ok {
+			return providerBinding{}, fmt.Errorf("%s model_provider: provider %q was not planned", phase, address)
+		}
+		return binding, nil
+	default:
+		return providerBinding{}, fmt.Errorf("%s model_provider reference has unsupported state %q", phase, override.State)
+	}
+}
+
+func resolveReviseTriageProjection(
+	projection *researchspec.ReviseTriageProviderProjection,
+	catalog config.RootDefaultsCatalog,
+	providers, rootProviders map[string]*provider.Config,
+	moduleScope string,
+) (*provider.Config, error) {
+	if projection == nil || !projection.Enabled {
+		return nil, nil
+	}
+	ref, known, err := projection.EffectiveKnownRef()
+	if err != nil {
+		return nil, fmt.Errorf("revise_triage model_provider: %w", err)
+	}
+	if !known {
+		return nil, nil
+	}
+	switch ref.State {
+	case config.RefExplicitNull:
+		return nil, fmt.Errorf("revise_triage model_provider cannot be explicitly null")
+	case config.RefAddress:
+		if strings.TrimSpace(ref.Address) == "" {
+			return nil, fmt.Errorf("revise_triage model_provider reference address must not be empty")
+		}
+		binding, ok := lookupProviderByScope(providers, rootProviders, ref.Address, ref.Scope, moduleScope)
+		if !ok || binding.config == nil {
+			return nil, fmt.Errorf("revise_triage model_provider: provider %q was not planned", ref.Address)
+		}
+		return binding.config, nil
+	case config.RefUnset:
+		candidates := uniqueProviderCandidates(catalog.ProviderAddrs)
+		switch len(candidates) {
+		case 0:
+			return nil, fmt.Errorf("revise_triage model_provider: no default model_provider available")
+		case 1:
+			binding, ok := lookupProviderByScope(providers, rootProviders, candidates[0], config.RootModuleScope, moduleScope)
+			if !ok || binding.config == nil {
+				return nil, fmt.Errorf("revise_triage model_provider: provider %q was not planned", candidates[0])
+			}
+			return binding.config, nil
+		default:
+			return nil, fmt.Errorf(
+				"revise_triage model_provider must be explicitly specified when multiple model_provider blocks are declared: %s",
+				strings.Join(candidates, ", "),
+			)
+		}
+	default:
+		return nil, fmt.Errorf("revise_triage model_provider reference has unsupported state %q", ref.State)
+	}
+}
+
+func uniqueProviderCandidates(candidates []string) []string {
+	seen := make(map[string]struct{}, len(candidates))
+	result := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		if _, exists := seen[candidate]; exists {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		result = append(result, candidate)
+	}
+	slices.Sort(result)
+	return result
+}
+
+func phaseHarnessSpec(binding harnessBinding) *harness.Spec {
+	if binding.address == "" || binding.spec.Address == "" {
+		return nil
+	}
+	return harnessSpecPointer(binding.spec)
+}
+
+func phaseExecutionSpec(
+	binding harnessBinding,
+	resolved config.ResolvedPhaseRefs,
+) *PhaseExecutionSpec {
+	return &PhaseExecutionSpec{
+		HarnessAddr:       binding.address,
+		HarnessScope:      binding.scope,
+		Harness:           phaseHarnessSpec(binding),
+		ModelProviderAddr: resolved.ModelProviderAddr,
+		Model:             resolved.Model,
+	}
+}
+
+func resolveResearchExecution(
+	catalog config.RootDefaultsCatalog,
+	moduleScope string,
+	providers, rootProviders map[string]*provider.Config,
+	sandboxes, rootSandboxes map[string]sandbox.Spec,
+	harnesses, rootHarnesses map[string]harness.Spec,
+	configValue researchspec.Config,
+) (ResearchPlan, error) {
+	parentRefs := config.ExecutionTargetRefs{
+		Harness:       effectiveExecutionRef(configValue.Harness, configValue.HarnessRef),
+		Sandbox:       effectiveExecutionRef(configValue.Sandbox, configValue.SandboxRef),
+		ModelProvider: effectiveExecutionRef(configValue.ModelProvider, configValue.ModelProviderRef),
+	}
+	resolved, err := config.ResolveExecutionDefaults(catalog, parentRefs)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+	parentSandboxScope := resolveParentScope(parentRefs.Sandbox)
+	sandboxSpec, ok := lookupSandboxByScope(sandboxes, rootSandboxes, resolved.SandboxAddr, parentSandboxScope, moduleScope)
+	if !ok {
+		return ResearchPlan{}, fmt.Errorf("sandbox %q was not planned", resolved.SandboxAddr)
+	}
+	parentHarnessScope := resolveParentScope(parentRefs.Harness)
+	harnessSpec, ok := lookupHarnessByScope(harnesses, rootHarnesses, resolved.HarnessAddr, parentHarnessScope, moduleScope)
+	if !ok {
+		return ResearchPlan{}, fmt.Errorf("harness %q was not planned", resolved.HarnessAddr)
+	}
+	parentHarness := harnessBinding{spec: harnessSpec, address: resolved.HarnessAddr, scope: parentHarnessScope}
+	parentProvider, ok := lookupProviderByScope(
+		providers, rootProviders, resolved.ModelProviderAddr, resolveParentScope(parentRefs.ModelProvider), moduleScope,
+	)
+	if resolved.ModelProviderAddr != "" && !ok {
+		return ResearchPlan{}, fmt.Errorf("research model_provider: provider %q was not planned", resolved.ModelProviderAddr)
+	}
+	parentPhase := config.ResolvedPhaseRefs{
+		HarnessAddr:       resolved.HarnessAddr,
+		ModelProviderAddr: resolved.ModelProviderAddr,
+		Model:             configValue.Model,
+	}
+
+	collectionOverride := config.PhaseOverrideRefs{}
+	if configValue.Collection != nil {
+		collectionOverride.Harness = effectiveExecutionRef(configValue.Collection.Harness, configValue.Collection.HarnessRef)
+		collectionOverride.ModelProvider = effectiveExecutionRef(configValue.Collection.ModelProvider, configValue.Collection.ModelProviderRef)
+		if configValue.Collection.Model != nil {
+			collectionOverride.Model = *configValue.Collection.Model
+		}
+	}
+	if collectionOverride.ModelProvider.State == config.RefUnset {
+		flat := effectiveExecutionRef(configValue.CollectionModelProvider, configValue.CollectionModelProviderRef)
+		collectionOverride.ModelProvider = flat
+	}
+	collectionResolved := config.ResolvePhaseOverride(parentPhase, collectionOverride)
+	collectionHarness, err := resolvePhaseHarness(
+		"collection", collectionOverride.Harness, parentHarness, harnesses, rootHarnesses, moduleScope,
+	)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+	collectionProvider, err := resolvePhaseProviderBinding(
+		"collection", collectionOverride.ModelProvider, collectionResolved.ModelProviderAddr,
+		parentProvider, providers, rootProviders, moduleScope,
+	)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+
+	collectionQCOverride := config.PhaseOverrideRefs{}
+	if configValue.CollectionQC != nil {
+		collectionQCOverride.Harness = effectiveExecutionRef(configValue.CollectionQC.Harness, configValue.CollectionQC.HarnessRef)
+		collectionQCOverride.ModelProvider = effectiveExecutionRef(configValue.CollectionQC.ModelProvider, configValue.CollectionQC.ModelProviderRef)
+		if configValue.CollectionQC.Model != nil {
+			collectionQCOverride.Model = *configValue.CollectionQC.Model
+		}
+	}
+	collectionQCResolved := config.ResolvePhaseOverride(parentPhase, collectionQCOverride)
+	collectionQCHarness, err := resolvePhaseHarness(
+		"collection qc", collectionQCOverride.Harness, parentHarness, harnesses, rootHarnesses, moduleScope,
+	)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+	collectionQCProvider, err := resolvePhaseProviderBinding(
+		"collection qc", collectionQCOverride.ModelProvider, collectionQCResolved.ModelProviderAddr,
+		parentProvider, providers, rootProviders, moduleScope,
+	)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+
+	var qcProvider providerBinding
+	var qcPhase *PhaseExecutionSpec
+	var qcResolved config.ResolvedPhaseRefs
+	if configValue.QC != nil {
+		qcOverride := config.PhaseOverrideRefs{
+			Harness:       effectiveExecutionRef(configValue.QC.Harness, configValue.QC.HarnessRef),
+			ModelProvider: effectiveExecutionRef(configValue.QC.ModelProvider, configValue.QC.ModelProviderRef),
+		}
+		if configValue.QC.Model != nil {
+			qcOverride.Model = *configValue.QC.Model
+		}
+		qcResolved = config.ResolvePhaseOverride(parentPhase, qcOverride)
+		qcHarness, harnessErr := resolvePhaseHarness(
+			"qc", qcOverride.Harness, parentHarness, harnesses, rootHarnesses, moduleScope,
+		)
+		if harnessErr != nil {
+			return ResearchPlan{}, harnessErr
+		}
+		qcProvider, err = resolvePhaseProviderBinding(
+			"qc", qcOverride.ModelProvider, qcResolved.ModelProviderAddr,
+			parentProvider, providers, rootProviders, moduleScope,
+		)
+		if err != nil {
+			return ResearchPlan{}, err
+		}
+		qcPhase = phaseExecutionSpec(qcHarness, qcResolved)
+	}
+
+	var reviseTriageProvider providerBinding
+	if configValue.QC != nil && configValue.QC.ReviseTriage != nil {
+		reviseTriage := configValue.QC.ReviseTriage
+		reviseTriageOverride := config.PhaseOverrideRefs{
+			ModelProvider: effectiveExecutionRef(reviseTriage.ModelProvider, reviseTriage.ModelProviderRef),
+		}
+		if reviseTriage.Model != nil {
+			reviseTriageOverride.Model = *reviseTriage.Model
+		}
+		reviseTriageResolved := config.ResolvePhaseOverride(qcResolved, reviseTriageOverride)
+		reviseTriageProvider, err = resolvePhaseProviderBinding(
+			"revise_triage", reviseTriageOverride.ModelProvider, reviseTriageResolved.ModelProviderAddr,
+			qcProvider, providers, rootProviders, moduleScope,
+		)
+		if err != nil {
+			return ResearchPlan{}, err
+		}
+		if reviseTriageProvider.config == nil {
+			return ResearchPlan{}, fmt.Errorf("revise_triage model_provider: no default model_provider available")
+		}
+	}
+
+	sandboxResult := sandboxSpec.Clone()
+	harnessResult := harnessSpec.Clone()
+	return ResearchPlan{
+		Config:               configValue,
+		ModuleScope:          moduleScope,
+		Provider:             parentProvider.config,
+		CollectionProvider:   collectionProvider.config,
+		QCProvider:           qcProvider.config,
+		ReviseTriageProvider: reviseTriageProvider.config,
+		CollectionQCProvider: collectionQCProvider.config,
+		Sandbox:              &sandboxResult,
+		Harness:              &harnessResult,
+		CollectionPhase:      phaseExecutionSpec(collectionHarness, collectionResolved),
+		CollectionQCPhase:    phaseExecutionSpec(collectionQCHarness, collectionQCResolved),
+		QCPhase:              qcPhase,
+		RootDefaultsCatalog:  cloneRootCatalog(catalog),
+		Sandboxes:            cloneSandboxSpecs(sandboxes),
+		Harnesses:            cloneHarnessSpecs(harnesses),
+	}, nil
+}
+
+func encodeResearchSnapshot(snapshot researchSnapshot, model cty.Value, sensitive bool) (cty.Value, error) {
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		return cty.NilVal, fmt.Errorf("encode research plan: %w", err)
+	}
+	payload := cty.StringVal(string(encoded))
+	if sensitive {
+		payload = corespec.MarkSensitive(payload)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"model":   model,
+		"payload": payload,
+	}), nil
+}
+
+func decodeResearchSnapshot(value cty.Value) (researchSnapshot, bool, error) {
+	snapshot, err := decodeResearchSnapshotPayload(value)
+	if err != nil {
+		return researchSnapshot{}, false, err
+	}
+	return snapshot, corespec.IsSensitive(value), nil
+}
+
+func decodeResearchSnapshotPayload(value cty.Value) (researchSnapshot, error) {
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() ||
+		!unmarked.Type().HasAttribute("payload") {
+		return researchSnapshot{}, fmt.Errorf("research plan snapshot is invalid")
+	}
+	payload := unmarked.GetAttr("payload")
+	if payload.IsNull() || !payload.IsKnown() || !payload.Type().Equals(cty.String) {
+		return researchSnapshot{}, fmt.Errorf("research plan payload is invalid")
+	}
+	var snapshot researchSnapshot
+	if err := json.Unmarshal([]byte(payload.AsString()), &snapshot); err != nil {
+		return researchSnapshot{}, fmt.Errorf("decode research plan: %w", err)
+	}
+	return snapshot, nil
+}
+
+func snapshotModelValue(value cty.Value, snapshot researchSnapshot) cty.Value {
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.Type().IsObjectType() && unmarked.Type().HasAttribute("model") {
+		model := unmarked.GetAttr("model")
+		if model.Type().Equals(cty.String) && model.IsKnown() && !model.IsNull() {
+			return model
+		}
+	}
+	if snapshot.Expression != "" {
+		return cty.StringVal("<dynamic>")
+	}
+	return cty.StringVal(snapshot.Model)
+}
+
+func FinalizeResearchSnapshot(value cty.Value, root RootExecutionSnapshot) (cty.Value, error) {
+	snapshot, sensitive, err := decodeResearchSnapshot(value)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	model := snapshotModelValue(value, snapshot)
+	rootProviders, rootSandboxes, rootHarnesses := rootExecutionTables(root)
+	rootProviderSnapshots, rootProviderSensitive, err := snapshotProviderConfigs(rootProviders, bindingScopeRoot)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	localProviders := snapshot.Providers
+	localProviderConfigs := restoreProviders(localProviders)
+	providers, providerSensitive, err := mergeProviderSnapshots(localProviders, rootProviders)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	snapshot.RootProviders = rootProviderSnapshots
+	snapshot.Providers = providers
+	catalog := cloneRootCatalog(root.Catalog)
+	snapshot.RootDefaultsCatalog = &catalog
+	snapshot.RootSandboxes = cloneSandboxSpecs(rootSandboxes)
+	snapshot.RootHarnesses = cloneHarnessSpecs(rootHarnesses)
+	snapshot.Sandboxes = mergeSandboxSpecs(rootSandboxes, snapshot.Sandboxes)
+	snapshot.Harnesses = mergeHarnessSpecs(rootHarnesses, snapshot.Harnesses)
+	sensitive = sensitive || providerSensitive || rootProviderSensitive ||
+		harnessTableSensitive(root.SensitiveHarnesses)
+	providerConfigs := make(map[string]*provider.Config, len(rootProviders)+len(localProviderConfigs))
+	maps.Copy(providerConfigs, rootProviders)
+	maps.Copy(providerConfigs, localProviderConfigs)
+	if snapshot.Expression != "" {
+		if snapshot.ReviseTriageProjection != nil && snapshot.ReviseTriageProjection.Enabled {
+			resolvedProvider, resolveErr := resolveReviseTriageProjection(
+				snapshot.ReviseTriageProjection, catalog, providerConfigs, rootProviders, snapshot.ModuleScope,
+			)
+			if resolveErr != nil {
+				return cty.NilVal, resolveErr
+			}
+			if resolvedProvider != nil {
+				reviseSnapshot, blockSensitive, snapshotErr := providerSnapshotForResolved(
+					resolvedProvider, localProviderConfigs, rootProviders,
+				)
+				if snapshotErr != nil {
+					return cty.NilVal, snapshotErr
+				}
+				snapshot.ReviseTriageProvider = reviseSnapshot
+				sensitive = sensitive || blockSensitive
+			}
+		}
+		return encodeResearchSnapshot(snapshot, model, sensitive)
+	}
+	configValue, err := decodeResearchConfig(snapshot)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	plan, err := resolveResearchExecution(
+		catalog,
+		snapshot.ModuleScope,
+		providerConfigs, rootProviders,
+		snapshot.Sandboxes, rootSandboxes,
+		snapshot.Harnesses, rootHarnesses,
+		configValue,
+	)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	snapshot.Sandbox = plan.Sandbox
+	snapshot.Harness = plan.Harness
+	for _, target := range []struct {
+		config *provider.Config
+		slot   **providerSnapshot
+	}{
+		{plan.Provider, &snapshot.Provider},
+		{plan.CollectionProvider, &snapshot.CollectionProvider},
+		{plan.QCProvider, &snapshot.QCProvider},
+		{plan.ReviseTriageProvider, &snapshot.ReviseTriageProvider},
+		{plan.CollectionQCProvider, &snapshot.CollectionQCProvider},
+	} {
+		providerSnapshot, blockSensitive, snapshotErr := providerSnapshotForResolved(
+			target.config, localProviderConfigs, rootProviders,
+		)
+		if snapshotErr != nil {
+			return cty.NilVal, snapshotErr
+		}
+		*target.slot = providerSnapshot
+		sensitive = sensitive || blockSensitive
+	}
+	snapshot.CollectionPhase = plan.CollectionPhase
+	snapshot.CollectionQCPhase = plan.CollectionQCPhase
+	snapshot.QCPhase = plan.QCPhase
+	return encodeResearchSnapshot(snapshot, model, sensitive)
 }
 
 func snapshotProviderConfig(configValue provider.Config) (*providerSnapshot, bool, error) {

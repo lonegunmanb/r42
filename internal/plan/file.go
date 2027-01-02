@@ -1,9 +1,14 @@
 package plan
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 )
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
 func Save(path string, planned *Plan) (string, error) {
 	encoded, err := Marshal(planned)
@@ -29,10 +34,34 @@ func Save(path string, planned *Plan) (string, error) {
 }
 
 func Load(path string) (*Plan, error) {
-	encoded, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read plan file: %w", err)
 	}
+	defer func() { _ = file.Close() }()
+	var magic [2]byte
+	n, readErr := io.ReadFull(file, magic[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("read plan file: %w", readErr)
+	}
+	afterPlanMagicRead()
+	if n == len(magic) && magic[0] == 0x1f && magic[1] == 0x8b {
+		compressedSize := int64(-1)
+		if info, statErr := file.Stat(); statErr == nil {
+			compressedSize = info.Size()
+		}
+		reader := io.MultiReader(bytes.NewReader(magic[:n]), file)
+		archive, err := loadArchiveFromReader(reader, compressedSize, defaultArchiveLimits())
+		if err != nil {
+			return nil, fmt.Errorf("decode plan file: %w", err)
+		}
+		return archive.Plan, nil
+	}
+	encoded, err := io.ReadAll(io.MultiReader(bytes.NewReader(magic[:n]), file))
+	if err != nil {
+		return nil, fmt.Errorf("read plan file: %w", err)
+	}
+	encoded = bytes.TrimPrefix(bytes.TrimLeft(encoded, " \t\r\n"), utf8BOM)
 	planned, err := Unmarshal(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("decode plan file: %w", err)

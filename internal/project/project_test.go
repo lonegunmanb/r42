@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -139,7 +141,7 @@ func TestProjectStatePersistsOutputsUntilNextInit(t *testing.T) {
 	require.NoError(t, Init(t.Context(), source, stateDirectory, InitOptions{}))
 	_, err = ReadOutputs(stateDirectory)
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "no saved outputs for the current configuration")
+	require.ErrorContains(t, err, "no saved outputs for the current configuration")
 }
 
 func TestProjectStateRejectsNonObjectOutputs(t *testing.T) {
@@ -165,7 +167,7 @@ func TestProjectStateRejectsNonObjectOutputs(t *testing.T) {
 			err := SaveOutputs(stateDirectory, "run-test", []byte(tt.outputs))
 
 			require.Error(t, err)
-			assert.ErrorContains(t, err, "JSON object")
+			require.ErrorContains(t, err, "JSON object")
 		})
 	}
 }
@@ -208,7 +210,7 @@ func TestReadOutputsRejectsMissingAndCorruptState(t *testing.T) {
 			_, err := ReadOutputs(stateDirectory)
 
 			require.Error(t, err)
-			assert.ErrorContains(t, err, tt.want)
+			require.ErrorContains(t, err, tt.want)
 		})
 	}
 }
@@ -228,7 +230,7 @@ func TestOpenRejectsStateFromDifferentInitialization(t *testing.T) {
 	_, _, err = Open(stateDirectory)
 
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "project state does not match initialized configuration")
+	require.ErrorContains(t, err, "project state does not match initialized configuration")
 }
 
 func TestReadOutputsRejectsStateFromDifferentInitialization(t *testing.T) {
@@ -247,7 +249,7 @@ func TestReadOutputsRejectsStateFromDifferentInitialization(t *testing.T) {
 	_, err = ReadOutputs(stateDirectory)
 
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "project state does not match initialized configuration")
+	require.ErrorContains(t, err, "project state does not match initialized configuration")
 }
 
 func TestInitFetchesRemoteConfigurationSource(t *testing.T) {
@@ -421,7 +423,7 @@ func TestOpenRejectsIncompleteInitialization(t *testing.T) {
 	_, _, err := Open(state)
 
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "run r42 init")
+	require.ErrorContains(t, err, "run r42 init")
 }
 
 func TestOpenRejectsInterruptedInitialization(t *testing.T) {
@@ -471,7 +473,148 @@ func TestInitRejectsConfigurationInsideStateDirectory(t *testing.T) {
 	err := Init(t.Context(), source, state, InitOptions{})
 
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "must be outside")
+	require.ErrorContains(t, err, "must be outside")
+}
+
+type projectFakeReleaseFetcher struct {
+	checksums []byte
+	calls     int
+}
+
+func (f *projectFakeReleaseFetcher) FetchReleaseAsset(
+	_ context.Context, _, _, _, _, filename, _ string,
+) ([]byte, error) {
+	f.calls++
+	if filename == "checksums.txt" {
+		return f.checksums, nil
+	}
+	return nil, errors.New("unexpected release asset")
+}
+
+type projectFakeAttestationVerifier struct {
+	calls int
+	err   error
+}
+
+func (v *projectFakeAttestationVerifier) VerifyAttestation(
+	_ context.Context, _, _, _, _ string, _ []byte, _ string,
+) error {
+	v.calls++
+	return v.err
+}
+
+func projectHarnessChecksums(name, digest string) []byte {
+	return []byte(digest + "  nib-harness-" + name + "_linux_amd64.zip\n")
+}
+
+func TestInitWritesPluginLockFileForRemoteHarness(t *testing.T) {
+	t.Parallel()
+
+	source := t.TempDir()
+	state := filepath.Join(t.TempDir(), ".r42")
+	writeProjectFile(t, source, "main.r42.hcl", `
+harness "demo" {
+  source    = "github.com/acme/harness-demo"
+  version   = "1.0.0"
+  signature = "attestation"
+}
+`)
+	digest := strings.Repeat("a", 64)
+	fetcher := &projectFakeReleaseFetcher{checksums: projectHarnessChecksums("demo", digest)}
+	verifier := &projectFakeAttestationVerifier{}
+
+	err := Init(t.Context(), source, state, InitOptions{
+		PluginLockOpts: nibharness.LockOptions{
+			ReleaseFetcher:      fetcher,
+			AttestationVerifier: verifier,
+		},
+	})
+
+	require.NoError(t, err)
+	assert.FileExists(t, filepath.Join(state, nibharness.LockFileName))
+	assert.FileExists(t, filepath.Join(state, "config", ".initialized.json"))
+	assert.NoFileExists(t, filepath.Join(state, transactionFileName))
+	lockFile, err := nibharness.ReadLockFileWithOptions(state, nibharness.LockOptions{})
+	require.NoError(t, err)
+	require.Len(t, lockFile.Plugins, 1)
+	assert.Equal(t, "demo", lockFile.Plugins[0].Name)
+	assert.Equal(t, digest, lockFile.Plugins[0].Assets["linux_amd64"].SHA256)
+	assert.Equal(t, 1, fetcher.calls)
+	assert.Equal(t, 1, verifier.calls)
+}
+
+func TestInitSkipsPluginLockFileForPureV1Configuration(t *testing.T) {
+	t.Parallel()
+
+	source := t.TempDir()
+	state := filepath.Join(t.TempDir(), ".r42")
+	writeProjectFile(t, source, "main.r42.hcl", `output "answer" { value = "42" }`)
+
+	require.NoError(t, Init(t.Context(), source, state, InitOptions{}))
+
+	assert.NoFileExists(t, filepath.Join(state, nibharness.LockFileName))
+	assert.FileExists(t, filepath.Join(state, "config", ".initialized.json"))
+	assert.NoFileExists(t, filepath.Join(state, transactionFileName))
+}
+
+func TestInitPluginVerificationFailureWritesNoState(t *testing.T) {
+	t.Parallel()
+
+	source := t.TempDir()
+	state := filepath.Join(t.TempDir(), ".r42")
+	writeProjectFile(t, source, "main.r42.hcl", `
+harness "demo" {
+  source    = "github.com/acme/harness-demo"
+  version   = "1.0.0"
+  signature = "attestation"
+}
+`)
+	fetcher := &projectFakeReleaseFetcher{checksums: projectHarnessChecksums("demo", strings.Repeat("b", 64))}
+	verifier := &projectFakeAttestationVerifier{err: errors.New("forged attestation")}
+
+	err := Init(t.Context(), source, state, InitOptions{
+		PluginLockOpts: nibharness.LockOptions{
+			ReleaseFetcher:      fetcher,
+			AttestationVerifier: verifier,
+		},
+	})
+
+	require.Error(t, err)
+	require.ErrorContains(t, err, "forged attestation")
+	assert.NoFileExists(t, filepath.Join(state, nibharness.LockFileName))
+	assert.NoFileExists(t, filepath.Join(state, "config", ".initialized.json"))
+	assert.NoFileExists(t, filepath.Join(state, StateFileName))
+	assert.NoFileExists(t, filepath.Join(state, transactionFileName))
+	assert.Equal(t, 1, fetcher.calls)
+	assert.Equal(t, 1, verifier.calls)
+}
+
+func TestInitInterruptedPluginVerificationFailureKeepsTransactionMarker(t *testing.T) {
+	t.Parallel()
+
+	source := t.TempDir()
+	state := filepath.Join(t.TempDir(), ".r42")
+	writeProjectFile(t, source, "main.r42.hcl", `
+harness "demo" {
+  source    = "github.com/acme/harness-demo"
+  version   = "1.0.0"
+  signature = "attestation"
+}
+`)
+	require.NoError(t, os.MkdirAll(state, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(state, transactionFileName), []byte("interrupted\n"), 0o600))
+
+	err := Init(t.Context(), source, state, InitOptions{
+		PluginLockOpts: nibharness.LockOptions{
+			ReleaseFetcher:      &projectFakeReleaseFetcher{checksums: projectHarnessChecksums("demo", strings.Repeat("c", 64))},
+			AttestationVerifier: &projectFakeAttestationVerifier{err: errors.New("forged attestation")},
+		},
+	})
+
+	require.Error(t, err)
+	assert.FileExists(t, filepath.Join(state, transactionFileName))
+	assert.NoFileExists(t, filepath.Join(state, nibharness.LockFileName))
+	assert.NoFileExists(t, filepath.Join(state, "config", ".initialized.json"))
 }
 
 func writeProjectFile(t *testing.T, root, relativePath, content string) {

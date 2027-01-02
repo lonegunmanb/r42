@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	r42config "github.com/lonegunmanb/r42/internal/config"
 	internalplan "github.com/lonegunmanb/r42/internal/plan"
 	"github.com/lonegunmanb/r42/internal/provider"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
@@ -20,6 +21,13 @@ const (
 	DefaultCollectionBatchSize   = 10
 	DefaultMaxCollectionRounds   = 10
 	DefaultCollectionQCCriterion = "The registered evidence artifacts must provide sufficient evidence to answer the research task."
+
+	DefaultReviseTriageTimeout         = 60 * time.Second
+	DefaultReviseTriageMaxOutputTokens = 2048
+	MinReviseTriageTimeout             = 5 * time.Second
+	MaxReviseTriageTimeout             = 5 * time.Minute
+	MinReviseTriageMaxOutputTokens     = 256
+	MaxReviseTriageMaxOutputTokens     = 16384
 )
 
 var collectionBlockedBuiltIns = []string{
@@ -70,7 +78,12 @@ type SessionPolicy struct {
 
 type Config struct {
 	PhaseMode                       PhaseMode
+	Sandbox                         cty.Value
+	Harness                         cty.Value
 	ModelProvider                   cty.Value
+	SandboxRef                      r42config.OptionalRef
+	HarnessRef                      r42config.OptionalRef
+	ModelProviderRef                r42config.OptionalRef
 	Model                           string
 	Profile                         string
 	ReasoningEffort                 *string
@@ -88,6 +101,8 @@ type Config struct {
 	ToolUses                        []ToolUse
 	QC                              *QCConfig
 	CollectionModelProvider         cty.Value
+	CollectionModelProviderRef      r42config.OptionalRef
+	Collection                      *CollectionConfig
 	CollectionToolIDs               []string
 	CollectionMCPToolIDs            []string
 	CollectionMCPResourceIDs        []string
@@ -103,6 +118,8 @@ type Config struct {
 	MaxCollectionRounds             *int
 	MaxCollectionRoundsSet          bool
 	CollectionQC                    *CollectionQCConfig
+	ContextGovernor                 ContextGovernorConfig
+	Tolerations                     []TolerationConfig
 	Starlark                        StarlarkConfig
 }
 
@@ -188,10 +205,34 @@ func (c Config) Validate() error {
 	if err := starlark.validate(); err != nil {
 		return err
 	}
+	if err := c.ContextGovernor.Validate(); err != nil {
+		return fmt.Errorf("research: %w", err)
+	}
+	if err := validateTolerations(c.Tolerations); err != nil {
+		return err
+	}
 	if err := validateFinalQCStrictness(defaultFinalQCStrictness(c.FinalQCStrictness)); err != nil {
 		return fmt.Errorf("research: %w", err)
 	}
 	if err := validateOptionalProviderReference(c.ModelProvider, "research model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalKindReference(c.Sandbox, "sandbox", "sandbox.", "research sandbox"); err != nil {
+		return err
+	}
+	if err := validateOptionalKindReference(c.Harness, "harness", "harness.", "research harness"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.SandboxRef, "sandbox", "sandbox.", "research sandbox"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.HarnessRef, "harness", "harness.", "research harness"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.ModelProviderRef, "provider", "model_provider.", "research model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.CollectionModelProviderRef, "provider", "model_provider.", "research collection_model_provider"); err != nil {
 		return err
 	}
 	if err := validateToolIDs(c.Policy.ToolIDs, "research tool_ids"); err != nil {
@@ -220,6 +261,14 @@ func (c Config) Validate() error {
 	}
 	if err := validateOptionalProviderReference(c.CollectionModelProvider, "research collection_model_provider"); err != nil {
 		return err
+	}
+	if err := c.validateCollectionConflict(); err != nil {
+		return err
+	}
+	if c.Collection != nil {
+		if err := c.Collection.Validate(); err != nil {
+			return err
+		}
 	}
 	researchToolIDs := slices.Clone(c.Policy.ToolIDs)
 	if c.TerminateToolID != nil {
@@ -286,6 +335,9 @@ func (c Config) Validate() error {
 		if err := c.QC.Validate(); err != nil {
 			return err
 		}
+		if err := c.validateReviseTriageProvider(); err != nil {
+			return err
+		}
 	}
 	if c.CollectionQC != nil {
 		if err := c.CollectionQC.Validate(); err != nil {
@@ -346,8 +398,11 @@ func (c Config) validateCollectionOnly() error {
 }
 
 func (c Config) validateResearchOnly() error {
-	if hasValue(c.CollectionModelProvider) {
+	if c.CollectionModelProviderRef.State != r42config.RefUnset || hasValue(c.CollectionModelProvider) {
 		return errors.New("research_only forbids collection_model_provider")
+	}
+	if c.Collection != nil {
+		return errors.New("research_only forbids collection")
 	}
 	if len(c.CollectionToolIDs) > 0 {
 		return errors.New("research_only forbids collection_tool_ids")
@@ -375,6 +430,18 @@ func (c Config) validateResearchOnly() error {
 	}
 	if c.CollectionQC != nil {
 		return errors.New("research_only forbids collection_qc")
+	}
+	return nil
+}
+
+func (c Config) validateCollectionConflict() error {
+	if c.Collection == nil {
+		return nil
+	}
+	collectionProvider := effectiveOptionalRef(c.Collection.ModelProvider, c.Collection.ModelProviderRef)
+	flatProvider := effectiveOptionalRef(c.CollectionModelProvider, c.CollectionModelProviderRef)
+	if collectionProvider.State != r42config.RefUnset && flatProvider.State != r42config.RefUnset {
+		return errors.New("collection model_provider cannot be combined with collection_model_provider")
 	}
 	return nil
 }
@@ -553,7 +620,10 @@ func toolUseObject(value cty.Value, name string) (cty.Value, error) {
 
 type QCConfig struct {
 	Criteria           cty.Value
+	Harness            cty.Value
+	HarnessRef         r42config.OptionalRef
 	ModelProvider      cty.Value
+	ModelProviderRef   r42config.OptionalRef
 	Model              *string
 	ReasoningEffort    *string
 	Retry              provider.RetryOverride
@@ -567,16 +637,136 @@ type QCConfig struct {
 	DisabledSkills     []string
 	Permission         *Permission
 	MaxRounds          int
+	ReviseTriage       *ReviseTriageConfig
+}
+
+// ReviseTriageConfig configures the optional Final QC revise_triage block.
+type ReviseTriageConfig struct {
+	ModelProvider    cty.Value
+	ModelProviderRef r42config.OptionalRef
+	Model            *string
+	ReasoningEffort  *string
+	Timeout          time.Duration
+	MaxOutputTokens  int
+}
+
+func (c ReviseTriageConfig) Validate() error {
+	if err := validateOptionalProviderReference(c.ModelProvider, "revise_triage model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.ModelProviderRef, "provider", "model_provider.", "revise_triage model_provider"); err != nil {
+		return err
+	}
+	if c.Model != nil && strings.TrimSpace(*c.Model) == "" {
+		return errors.New("revise_triage model must not be empty")
+	}
+	if c.ReasoningEffort != nil {
+		switch *c.ReasoningEffort {
+		case "low", "medium", "high":
+		default:
+			return errors.New("revise_triage reasoning_effort must be low, medium, or high")
+		}
+	}
+	if c.Timeout < MinReviseTriageTimeout || c.Timeout > MaxReviseTriageTimeout {
+		return errors.New("revise_triage timeout must be between 5s and 5m")
+	}
+	if c.MaxOutputTokens < MinReviseTriageMaxOutputTokens || c.MaxOutputTokens > MaxReviseTriageMaxOutputTokens {
+		return errors.New("revise_triage max_output_tokens must be between 256 and 16384")
+	}
+	return nil
+}
+
+// ContextGovernorConfig tunes the session context window and read-only quota.
+type ContextGovernorConfig struct {
+	ContextWindow         int `json:"context_window,omitempty"`
+	AutoCompactTokenLimit int `json:"auto_compact_token_limit,omitempty"`
+	ReadOnlyCallCap       int `json:"read_only_call_cap,omitempty"`
+}
+
+func (c ContextGovernorConfig) Validate() error {
+	if c.ContextWindow < 0 {
+		return errors.New("context_window must be positive")
+	}
+	if c.AutoCompactTokenLimit < 0 {
+		return errors.New("auto_compact_token_limit must be positive")
+	}
+	if c.ReadOnlyCallCap < 0 {
+		return errors.New("read_only_call_cap must be positive")
+	}
+	if c.ContextWindow > 0 && c.AutoCompactTokenLimit > 0 && c.AutoCompactTokenLimit >= c.ContextWindow {
+		return errors.New("auto_compact_token_limit must be less than context_window")
+	}
+	return nil
+}
+
+// TolerationConfig mirrors a single scheduling toleration entry.
+type TolerationConfig struct {
+	Key      string `json:"key"`
+	Operator string `json:"operator"`
+	Value    string `json:"value,omitempty"`
+	Effect   string `json:"effect"`
+}
+
+func validateTolerations(tolerations []TolerationConfig) error {
+	for index, toleration := range tolerations {
+		if strings.TrimSpace(toleration.Key) == "" {
+			return fmt.Errorf("tolerations[%d] key must not be empty", index)
+		}
+		switch toleration.Operator {
+		case "Equal":
+			if toleration.Value == "" {
+				return fmt.Errorf("tolerations[%d] value is required for Equal operator", index)
+			}
+		case "Exists":
+			if toleration.Value != "" {
+				return fmt.Errorf("tolerations[%d] value must be empty for Exists operator", index)
+			}
+		default:
+			return fmt.Errorf("tolerations[%d] operator must be Equal or Exists", index)
+		}
+		switch toleration.Effect {
+		case "NoSchedule", "PreferNoSchedule", "NoExecute":
+		default:
+			return fmt.Errorf("tolerations[%d] effect must be NoSchedule, PreferNoSchedule, or NoExecute", index)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateReviseTriageProvider() error {
+	if c.QC == nil || c.QC.ReviseTriage == nil {
+		return nil
+	}
+	ref := effectiveOptionalRef(c.QC.ReviseTriage.ModelProvider, c.QC.ReviseTriage.ModelProviderRef)
+	if ref.State == r42config.RefUnset {
+		ref = effectiveOptionalRef(c.QC.ModelProvider, c.QC.ModelProviderRef)
+	}
+	if ref.State == r42config.RefUnset {
+		ref = effectiveOptionalRef(c.ModelProvider, c.ModelProviderRef)
+	}
+	if ref.State == r42config.RefExplicitNull {
+		return errors.New("revise_triage model_provider cannot be explicitly null")
+	}
+	return nil
 }
 
 func (c QCConfig) Validate() error {
 	if err := validateCriteria(c.Criteria, "qc"); err != nil {
 		return err
 	}
+	if err := validateOptionalKindReference(c.Harness, "harness", "harness.", "qc harness"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.HarnessRef, "harness", "harness.", "qc harness"); err != nil {
+		return err
+	}
 	if err := validateToolIDs(c.ToolIDs, "qc tool_ids"); err != nil {
 		return err
 	}
 	if err := validateOptionalProviderReference(c.ModelProvider, "qc model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.ModelProviderRef, "provider", "model_provider.", "qc model_provider"); err != nil {
 		return err
 	}
 	if err := validateToolCallQuota(c.ToolCallQuota, c.ToolIDs, "qc"); err != nil {
@@ -598,6 +788,11 @@ func (c QCConfig) Validate() error {
 	}
 	if err := c.Retry.Validate(); err != nil {
 		return fmt.Errorf("qc retry: %w", err)
+	}
+	if c.ReviseTriage != nil {
+		if err := c.ReviseTriage.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -628,12 +823,15 @@ func validateCriteria(criteria cty.Value, scope string) error {
 // CollectionQC on Config represents the default mandatory Collection QC
 // behavior: the research model and default semantic sufficiency criteria.
 type CollectionQCConfig struct {
-	Criteria        cty.Value
-	ModelProvider   cty.Value
-	Model           *string
-	ReasoningEffort *string
-	Retry           provider.RetryOverride
-	Permission      *Permission
+	Criteria         cty.Value
+	Harness          cty.Value
+	HarnessRef       r42config.OptionalRef
+	ModelProvider    cty.Value
+	ModelProviderRef r42config.OptionalRef
+	Model            *string
+	ReasoningEffort  *string
+	Retry            provider.RetryOverride
+	Permission       *Permission
 }
 
 func (c CollectionQCConfig) Validate() error {
@@ -642,7 +840,16 @@ func (c CollectionQCConfig) Validate() error {
 			return err
 		}
 	}
+	if err := validateOptionalKindReference(c.Harness, "harness", "harness.", "collection qc harness"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.HarnessRef, "harness", "harness.", "collection qc harness"); err != nil {
+		return err
+	}
 	if err := validateOptionalProviderReference(c.ModelProvider, "collection qc model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.ModelProviderRef, "provider", "model_provider.", "collection qc model_provider"); err != nil {
 		return err
 	}
 	if c.Model != nil && strings.TrimSpace(*c.Model) == "" {
@@ -662,16 +869,58 @@ func (c CollectionQCConfig) Validate() error {
 	return nil
 }
 
+// CollectionConfig configures the Collection phase overrides declared by the
+// v2 collection {} block.
+type CollectionConfig struct {
+	Harness          cty.Value
+	HarnessRef       r42config.OptionalRef
+	ModelProvider    cty.Value
+	ModelProviderRef r42config.OptionalRef
+	Model            *string
+}
+
+func (c CollectionConfig) Validate() error {
+	if err := validateOptionalKindReference(c.Harness, "harness", "harness.", "collection harness"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.HarnessRef, "harness", "harness.", "collection harness"); err != nil {
+		return err
+	}
+	if err := validateOptionalProviderReference(c.ModelProvider, "collection model_provider"); err != nil {
+		return err
+	}
+	if err := validateOptionalRefKind(c.ModelProviderRef, "provider", "model_provider.", "collection model_provider"); err != nil {
+		return err
+	}
+	if c.Model != nil && strings.TrimSpace(*c.Model) == "" {
+		return errors.New("collection model must not be empty")
+	}
+	return nil
+}
+
 // EffectiveCollectionQC resolves the Collection QC phase configuration from
 // the research defaults and the optional collection_qc overrides.
 type EffectiveCollectionQC struct {
-	Criteria        cty.Value
-	ModelProvider   cty.Value
-	Model           string
-	Profile         string
-	ReasoningEffort *string
-	Retry           provider.RetryPolicy
-	Permission      Permission
+	Criteria          cty.Value
+	HarnessAddr       string
+	ModelProviderAddr string
+	ModelProvider     cty.Value
+	Model             string
+	Profile           string
+	ReasoningEffort   *string
+	Retry             provider.RetryPolicy
+	Permission        Permission
+}
+
+type EffectiveCollection struct {
+	HarnessAddr       string
+	ModelProviderAddr string
+	ModelProvider     cty.Value
+	Model             string
+	Profile           string
+	ReasoningEffort   *string
+	Retry             provider.RetryPolicy
+	Permission        Permission
 }
 
 func DefaultCollectionQCCriteria() cty.Value {
@@ -688,14 +937,37 @@ func (c Config) EffectiveCollectionQC(providerRetry provider.RetryPolicy) (Effec
 	if err != nil {
 		return EffectiveCollectionQC{}, fmt.Errorf("research retry: %w", err)
 	}
+	parent := c.researchPhaseRefs()
+	parentProviderRef := effectiveOptionalRef(c.ModelProvider, c.ModelProviderRef)
+	overrideProviderRef := r42config.OptionalRef{State: r42config.RefUnset}
+	overrideProviderValue := cty.NilVal
+	override := r42config.PhaseOverrideRefs{}
+	if c.CollectionQC != nil {
+		overrideProviderRef = effectiveOptionalRef(c.CollectionQC.ModelProvider, c.CollectionQC.ModelProviderRef)
+		overrideProviderValue = c.CollectionQC.ModelProvider
+		override = r42config.PhaseOverrideRefs{
+			Harness:       effectiveOptionalRef(c.CollectionQC.Harness, c.CollectionQC.HarnessRef),
+			ModelProvider: overrideProviderRef,
+		}
+		if c.CollectionQC.Model != nil {
+			override.Model = *c.CollectionQC.Model
+		}
+	}
+	resolved := r42config.ResolvePhaseOverride(parent, override)
+	profile := c.ProfileName()
+	if c.CollectionQC != nil && c.CollectionQC.Model != nil {
+		profile = *c.CollectionQC.Model
+	}
 	effective := EffectiveCollectionQC{
-		ModelProvider:   c.ModelProvider,
-		Model:           c.Model,
-		Profile:         c.ProfileName(),
-		ReasoningEffort: cloneStringPointer(c.ReasoningEffort),
-		Retry:           researchRetry,
-		Permission:      defaultPermission(c.Policy.Permission),
-		Criteria:        DefaultCollectionQCCriteria(),
+		HarnessAddr:       resolved.HarnessAddr,
+		ModelProviderAddr: resolved.ModelProviderAddr,
+		ModelProvider:     resolvePhaseModelProvider(parentProviderRef, c.ModelProvider, overrideProviderRef, overrideProviderValue, resolved.ModelProviderAddr),
+		Model:             resolved.Model,
+		Profile:           profile,
+		ReasoningEffort:   cloneStringPointer(c.ReasoningEffort),
+		Retry:             researchRetry,
+		Permission:        defaultPermission(c.Policy.Permission),
+		Criteria:          DefaultCollectionQCCriteria(),
 	}
 	if c.CollectionQC == nil {
 		return effective, nil
@@ -703,13 +975,6 @@ func (c Config) EffectiveCollectionQC(providerRetry provider.RetryPolicy) (Effec
 	effective.Retry, err = provider.MergeRetry(researchRetry, c.CollectionQC.Retry)
 	if err != nil {
 		return EffectiveCollectionQC{}, fmt.Errorf("collection qc retry: %w", err)
-	}
-	if hasValue(c.CollectionQC.ModelProvider) {
-		effective.ModelProvider = c.CollectionQC.ModelProvider
-	}
-	if c.CollectionQC.Model != nil {
-		effective.Model = *c.CollectionQC.Model
-		effective.Profile = effective.Model
 	}
 	if c.CollectionQC.ReasoningEffort != nil {
 		effective.ReasoningEffort = cloneStringPointer(c.CollectionQC.ReasoningEffort)
@@ -723,22 +988,73 @@ func (c Config) EffectiveCollectionQC(providerRetry provider.RetryPolicy) (Effec
 	return effective, nil
 }
 
+// EffectiveCollection resolves the Collection phase configuration from the
+// research defaults and the optional collection {} block or v1 flat
+// collection_model_provider override.
+func (c Config) EffectiveCollection(providerRetry provider.RetryPolicy) (EffectiveCollection, error) {
+	if err := c.Validate(); err != nil {
+		return EffectiveCollection{}, err
+	}
+	researchRetry, err := provider.MergeRetry(providerRetry, c.Retry)
+	if err != nil {
+		return EffectiveCollection{}, fmt.Errorf("research retry: %w", err)
+	}
+	parent := c.researchPhaseRefs()
+	parentProviderRef := effectiveOptionalRef(c.ModelProvider, c.ModelProviderRef)
+	overrideProviderRef := r42config.OptionalRef{State: r42config.RefUnset}
+	overrideProviderValue := cty.NilVal
+	override := r42config.PhaseOverrideRefs{}
+	if c.Collection != nil {
+		overrideProviderRef = effectiveOptionalRef(c.Collection.ModelProvider, c.Collection.ModelProviderRef)
+		overrideProviderValue = c.Collection.ModelProvider
+		override.Harness = effectiveOptionalRef(c.Collection.Harness, c.Collection.HarnessRef)
+		if c.Collection.Model != nil {
+			override.Model = *c.Collection.Model
+		}
+	}
+	if overrideProviderRef.State == r42config.RefUnset {
+		flatRef := effectiveOptionalRef(c.CollectionModelProvider, c.CollectionModelProviderRef)
+		if flatRef.State != r42config.RefUnset {
+			overrideProviderRef = flatRef
+			overrideProviderValue = c.CollectionModelProvider
+		}
+	}
+	override.ModelProvider = overrideProviderRef
+	resolved := r42config.ResolvePhaseOverride(parent, override)
+	profile := c.ProfileName()
+	if c.Collection != nil && c.Collection.Model != nil {
+		profile = *c.Collection.Model
+	}
+	return EffectiveCollection{
+		HarnessAddr:       resolved.HarnessAddr,
+		ModelProviderAddr: resolved.ModelProviderAddr,
+		ModelProvider:     resolvePhaseModelProvider(parentProviderRef, c.ModelProvider, overrideProviderRef, overrideProviderValue, resolved.ModelProviderAddr),
+		Model:             resolved.Model,
+		Profile:           profile,
+		ReasoningEffort:   cloneStringPointer(c.ReasoningEffort),
+		Retry:             researchRetry,
+		Permission:        defaultPermission(c.Policy.Permission),
+	}, nil
+}
+
 type EffectiveQC struct {
-	Criteria         cty.Value
-	ModelProvider    cty.Value
-	Model            string
-	Profile          string
-	ReasoningEffort  *string
-	Retry            provider.RetryPolicy
-	ToolIDs          []string
-	ToolCallQuota    map[string]int
-	AllowedTools     []string
-	DisallowedTools  []string
-	SkillDirectories []string
-	Skills           []string
-	DisabledSkills   []string
-	Permission       Permission
-	MaxRounds        int
+	Criteria          cty.Value
+	HarnessAddr       string
+	ModelProviderAddr string
+	ModelProvider     cty.Value
+	Model             string
+	Profile           string
+	ReasoningEffort   *string
+	Retry             provider.RetryPolicy
+	ToolIDs           []string
+	ToolCallQuota     map[string]int
+	AllowedTools      []string
+	DisallowedTools   []string
+	SkillDirectories  []string
+	Skills            []string
+	DisabledSkills    []string
+	Permission        Permission
+	MaxRounds         int
 }
 
 func (c Config) EffectiveQC(providerRetry provider.RetryPolicy) (EffectiveQC, error) {
@@ -756,17 +1072,17 @@ func (c Config) EffectiveQC(providerRetry provider.RetryPolicy) (EffectiveQC, er
 	if err != nil {
 		return EffectiveQC{}, fmt.Errorf("qc retry: %w", err)
 	}
-
-	modelProvider := c.ModelProvider
-	if hasValue(c.QC.ModelProvider) {
-		modelProvider = c.QC.ModelProvider
+	parent := c.researchPhaseRefs()
+	parentProviderRef := effectiveOptionalRef(c.ModelProvider, c.ModelProviderRef)
+	overrideProviderRef := effectiveOptionalRef(c.QC.ModelProvider, c.QC.ModelProviderRef)
+	override := r42config.PhaseOverrideRefs{
+		Harness:       effectiveOptionalRef(c.QC.Harness, c.QC.HarnessRef),
+		ModelProvider: overrideProviderRef,
 	}
-	model := c.Model
-	profile := c.ProfileName()
 	if c.QC.Model != nil {
-		model = *c.QC.Model
-		profile = model
+		override.Model = *c.QC.Model
 	}
+	resolved := r42config.ResolvePhaseOverride(parent, override)
 	reasoningEffort := cloneStringPointer(c.ReasoningEffort)
 	if c.QC.ReasoningEffort != nil {
 		reasoningEffort = cloneStringPointer(c.QC.ReasoningEffort)
@@ -780,22 +1096,28 @@ func (c Config) EffectiveQC(providerRetry provider.RetryPolicy) (EffectiveQC, er
 	if disallowedTools == nil {
 		disallowedTools = DefaultQCDisallowedTools()
 	}
+	profile := c.ProfileName()
+	if c.QC.Model != nil {
+		profile = *c.QC.Model
+	}
 	return EffectiveQC{
-		Criteria:         c.QC.Criteria,
-		ModelProvider:    modelProvider,
-		Model:            model,
-		Profile:          profile,
-		ReasoningEffort:  reasoningEffort,
-		Retry:            qcRetry,
-		ToolIDs:          slices.Clone(c.QC.ToolIDs),
-		ToolCallQuota:    maps.Clone(c.QC.ToolCallQuota),
-		AllowedTools:     slices.Clone(c.QC.AllowedTools),
-		DisallowedTools:  disallowedTools,
-		SkillDirectories: slices.Clone(c.QC.SkillDirectories),
-		Skills:           slices.Clone(c.QC.Skills),
-		DisabledSkills:   slices.Clone(c.QC.DisabledSkills),
-		Permission:       permission,
-		MaxRounds:        maxRounds,
+		Criteria:          c.QC.Criteria,
+		HarnessAddr:       resolved.HarnessAddr,
+		ModelProviderAddr: resolved.ModelProviderAddr,
+		ModelProvider:     resolvePhaseModelProvider(parentProviderRef, c.ModelProvider, overrideProviderRef, c.QC.ModelProvider, resolved.ModelProviderAddr),
+		Model:             resolved.Model,
+		Profile:           profile,
+		ReasoningEffort:   reasoningEffort,
+		Retry:             qcRetry,
+		ToolIDs:           slices.Clone(c.QC.ToolIDs),
+		ToolCallQuota:     maps.Clone(c.QC.ToolCallQuota),
+		AllowedTools:      slices.Clone(c.QC.AllowedTools),
+		DisallowedTools:   disallowedTools,
+		SkillDirectories:  slices.Clone(c.QC.SkillDirectories),
+		Skills:            slices.Clone(c.QC.Skills),
+		DisabledSkills:    slices.Clone(c.QC.DisabledSkills),
+		Permission:        permission,
+		MaxRounds:         maxRounds,
 	}, nil
 }
 
@@ -819,6 +1141,88 @@ func defaultPermission(permission Permission) Permission {
 
 func hasValue(value cty.Value) bool {
 	return !value.Type().Equals(cty.NilType) && !value.IsNull()
+}
+
+func optionalRefAddress(ref r42config.OptionalRef) string {
+	if ref.State == r42config.RefAddress {
+		return ref.Address
+	}
+	return ""
+}
+
+func effectiveOptionalRef(value cty.Value, ref r42config.OptionalRef) r42config.OptionalRef {
+	if ref.State != r42config.RefUnset {
+		return ref
+	}
+	if value == cty.NilVal || value.Type().Equals(cty.NilType) {
+		return r42config.OptionalRef{State: r42config.RefUnset}
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return r42config.OptionalRef{State: r42config.RefExplicitNull}
+	}
+	if address, _, ok := referenceIdentity(value); ok {
+		return r42config.OptionalRef{State: r42config.RefAddress, Address: address}
+	}
+	return r42config.OptionalRef{State: r42config.RefUnset}
+}
+
+func (c Config) researchPhaseRefs() r42config.ResolvedPhaseRefs {
+	return r42config.ResolvedPhaseRefs{
+		HarnessAddr:       optionalRefAddress(effectiveOptionalRef(c.Harness, c.HarnessRef)),
+		ModelProviderAddr: optionalRefAddress(effectiveOptionalRef(c.ModelProvider, c.ModelProviderRef)),
+		Model:             c.Model,
+	}
+}
+
+func resolvePhaseModelProvider(
+	parentRef r42config.OptionalRef,
+	parentValue cty.Value,
+	overrideRef r42config.OptionalRef,
+	overrideValue cty.Value,
+	resolvedAddr string,
+) cty.Value {
+	if resolvedAddr == "" {
+		if overrideRef.State == r42config.RefExplicitNull || parentRef.State == r42config.RefExplicitNull {
+			return cty.NullVal(cty.EmptyObject)
+		}
+		return cty.NilVal
+	}
+	if overrideRef.State == r42config.RefAddress && overrideRef.Address == resolvedAddr && hasValue(overrideValue) {
+		return overrideValue
+	}
+	if parentRef.State == r42config.RefAddress && parentRef.Address == resolvedAddr && hasValue(parentValue) {
+		return parentValue
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"address": cty.StringVal(resolvedAddr),
+		"kind":    cty.StringVal("provider"),
+	})
+}
+
+func validateOptionalKindReference(value cty.Value, kind, prefix, name string) error {
+	if !hasValue(value) {
+		return nil
+	}
+	address, actualKind, ok := referenceIdentity(value)
+	if !ok || actualKind != kind || !hasNamedPrefix(address, prefix) {
+		return fmt.Errorf("%s must be a %s reference", name, kind)
+	}
+	return nil
+}
+
+func validateOptionalRefKind(ref r42config.OptionalRef, kind, prefix, name string) error {
+	switch ref.State {
+	case r42config.RefUnset, r42config.RefExplicitNull:
+		return nil
+	case r42config.RefAddress:
+		if !hasNamedPrefix(ref.Address, prefix) {
+			return fmt.Errorf("%s must be a %s reference", name, kind)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s reference has unsupported state %q", name, ref.State)
+	}
 }
 
 func validateOptionalProviderReference(value cty.Value, name string) error {
@@ -886,6 +1290,18 @@ func referenceIdentity(value cty.Value) (string, string, bool) {
 		fields[attribute] = field.AsString()
 	}
 	return fields["address"], fields["kind"], true
+}
+
+func referenceScope(value cty.Value) string {
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() || !unmarked.Type().HasAttribute("scope") {
+		return ""
+	}
+	field := unmarked.GetAttr("scope")
+	if !field.IsKnown() || field.IsNull() || !field.Type().Equals(cty.String) {
+		return ""
+	}
+	return field.AsString()
 }
 
 func hasNamedPrefix(value, prefix string) bool {

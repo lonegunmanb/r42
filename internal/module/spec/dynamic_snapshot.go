@@ -5,31 +5,49 @@ import (
 	"fmt"
 
 	"github.com/lonegunmanb/golden"
+	"github.com/lonegunmanb/r42/internal/config"
+	"github.com/lonegunmanb/r42/internal/harness"
 	"github.com/lonegunmanb/r42/internal/mcp"
 	internalplan "github.com/lonegunmanb/r42/internal/plan"
 	"github.com/lonegunmanb/r42/internal/provider"
 	researchspec "github.com/lonegunmanb/r42/internal/research/spec"
+	"github.com/lonegunmanb/r42/internal/sandbox"
 	corespec "github.com/lonegunmanb/r42/internal/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 type DynamicResearchPlan struct {
-	Expression   string
-	Providers    map[string]*provider.Config
-	Serial       bool
-	Tasks        cty.Value
-	MCPTools     mcp.ToolRegistry
-	MCPResources mcp.ResourceRegistry
+	Expression          string
+	ModuleScope         string
+	Providers           map[string]*provider.Config
+	RootProviders       map[string]*provider.Config
+	RootDefaultsCatalog config.RootDefaultsCatalog
+	Sandboxes           map[string]sandbox.Spec
+	RootSandboxes       map[string]sandbox.Spec
+	Harnesses           map[string]harness.Spec
+	RootHarnesses       map[string]harness.Spec
+	Serial              bool
+	Tasks               cty.Value
+	MCPTools            mcp.ToolRegistry
+	MCPResources        mcp.ResourceRegistry
 }
 
 type dynamicResearchSnapshot struct {
-	Expression   string                       `json:"expression"`
-	Providers    map[string]*providerSnapshot `json:"providers,omitempty"`
-	Serial       bool                         `json:"serial,omitempty"`
-	Tasks        *dynamicTasksSnapshot        `json:"tasks,omitempty"`
-	MCPTools     mcp.ToolRegistry             `json:"mcp_tools,omitempty"`
-	MCPResources mcp.ResourceRegistry         `json:"mcp_resources,omitempty"`
+	Expression              string                                         `json:"expression"`
+	ModuleScope             string                                         `json:"module_scope,omitempty"`
+	Providers               map[string]*providerSnapshot                   `json:"providers,omitempty"`
+	RootProviders           map[string]*providerSnapshot                   `json:"root_providers,omitempty"`
+	RootDefaultsCatalog     *config.RootDefaultsCatalog                    `json:"root_defaults_catalog,omitempty"`
+	Sandboxes               map[string]sandbox.Spec                        `json:"sandboxes,omitempty"`
+	RootSandboxes           map[string]sandbox.Spec                        `json:"root_sandboxes,omitempty"`
+	Harnesses               map[string]harness.Spec                        `json:"harnesses,omitempty"`
+	RootHarnesses           map[string]harness.Spec                        `json:"root_harnesses,omitempty"`
+	Serial                  bool                                           `json:"serial,omitempty"`
+	Tasks                   *dynamicTasksSnapshot                          `json:"tasks,omitempty"`
+	ReviseTriageProjections []*researchspec.ReviseTriageProviderProjection `json:"revise_triage_projections,omitempty"`
+	MCPTools                mcp.ToolRegistry                               `json:"mcp_tools,omitempty"`
+	MCPResources            mcp.ResourceRegistry                           `json:"mcp_resources,omitempty"`
 }
 
 type dynamicTasksSnapshot struct {
@@ -49,23 +67,21 @@ func EncodeDynamicResearchPlan(
 	if expression == "" {
 		return cty.NilVal, fmt.Errorf("dynamic research tasks expression is required")
 	}
+	moduleScope := planningModuleScope(planning)
 	providers, sensitive, err := snapshotAllProviders(planning)
 	if err != nil {
 		return cty.NilVal, err
 	}
+	sensitive = sensitive || harnessTableSensitive(HarnessSensitivity(planning))
+	sensitive = sensitive || corespec.IsSensitive(block.Tasks)
 	mcpTools := BuildMCPToolRegistry(planning)
 	if block.Tasks.IsWhollyKnown() {
 		configs, _, decodeErr := researchspec.DecodeDynamicTasks(block.Tasks)
 		if decodeErr != nil {
 			return cty.NilVal, decodeErr
 		}
-		plan := DynamicResearchPlan{Providers: restoreProviders(providers), MCPTools: mcpTools.Clone(), MCPResources: BuildMCPResourceRegistry(planning)}
 		for index, config := range configs {
-			resolved, resolveErr := plan.Resolve(config)
-			if resolveErr != nil {
-				return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, resolveErr)
-			}
-			if validateErr := ValidateResearchToolIDs(resolved.Config, registry); validateErr != nil {
+			if validateErr := ValidateResearchToolIDs(config, registry); validateErr != nil {
 				return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, validateErr)
 			}
 		}
@@ -79,8 +95,18 @@ func EncodeDynamicResearchPlan(
 			taskSnapshot = &dynamicTasksSnapshot{Type: typeJSON, Value: valueJSON}
 		}
 	}
+	var projections []*researchspec.ReviseTriageProviderProjection
+	if !block.Tasks.IsWhollyKnown() {
+		projections, err = researchspec.ExtractDynamicReviseTriageProjections(block.Tasks)
+		if err != nil {
+			return cty.NilVal, err
+		}
+	}
 	encoded, err := json.Marshal(dynamicResearchSnapshot{
-		Expression: expression, Providers: providers, Serial: block.Serial, Tasks: taskSnapshot, MCPTools: mcpTools, MCPResources: BuildMCPResourceRegistry(planning),
+		Expression: expression, ModuleScope: moduleScope, Providers: providers,
+		Sandboxes: snapshotSandboxes(planning), Harnesses: snapshotHarnesses(planning),
+		Serial: block.Serial, Tasks: taskSnapshot, MCPTools: mcpTools, MCPResources: BuildMCPResourceRegistry(planning),
+		ReviseTriageProjections: projections,
 	})
 	if err != nil {
 		return cty.NilVal, fmt.Errorf("encode dynamic research plan: %w", err)
@@ -96,28 +122,27 @@ func EncodeDynamicResearchPlan(
 }
 
 func DecodeDynamicResearchPlan(value cty.Value) (DynamicResearchPlan, error) {
-	unmarked, _ := value.UnmarkDeep()
-	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() ||
-		!unmarked.Type().HasAttribute("payload") {
-		return DynamicResearchPlan{}, fmt.Errorf("dynamic research plan snapshot is invalid")
+	snapshot, sensitive, err := decodeDynamicResearchSnapshot(value)
+	if err != nil {
+		return DynamicResearchPlan{}, err
 	}
-	payload := unmarked.GetAttr("payload")
-	if payload.IsNull() || !payload.IsKnown() || !payload.Type().Equals(cty.String) {
-		return DynamicResearchPlan{}, fmt.Errorf("dynamic research plan payload is invalid")
-	}
-	var snapshot dynamicResearchSnapshot
-	if err := json.Unmarshal([]byte(payload.AsString()), &snapshot); err != nil {
-		return DynamicResearchPlan{}, fmt.Errorf("decode dynamic research plan: %w", err)
-	}
-	if snapshot.Expression == "" {
-		return DynamicResearchPlan{}, fmt.Errorf("dynamic research plan expression is required")
-	}
+	return dynamicResearchPlanFromSnapshot(snapshot, sensitive)
+}
+
+func dynamicResearchPlanFromSnapshot(snapshot dynamicResearchSnapshot, sensitive bool) (DynamicResearchPlan, error) {
 	result := DynamicResearchPlan{
-		Expression:   snapshot.Expression,
-		Providers:    restoreProviders(snapshot.Providers),
-		Serial:       snapshot.Serial,
-		MCPTools:     snapshot.MCPTools.Clone(),
-		MCPResources: snapshot.MCPResources.Clone(),
+		Expression:          snapshot.Expression,
+		ModuleScope:         snapshot.ModuleScope,
+		Providers:           restoreProviders(snapshot.Providers),
+		RootProviders:       restoreProviders(snapshot.RootProviders),
+		RootDefaultsCatalog: rootCatalogValue(snapshot.RootDefaultsCatalog),
+		Sandboxes:           cloneSandboxSpecs(snapshot.Sandboxes),
+		RootSandboxes:       cloneSandboxSpecs(snapshot.RootSandboxes),
+		Harnesses:           cloneHarnessSpecs(snapshot.Harnesses),
+		RootHarnesses:       cloneHarnessSpecs(snapshot.RootHarnesses),
+		Serial:              snapshot.Serial,
+		MCPTools:            snapshot.MCPTools.Clone(),
+		MCPResources:        snapshot.MCPResources.Clone(),
 	}
 	if snapshot.Tasks != nil {
 		taskType, err := ctyjson.UnmarshalType(snapshot.Tasks.Type)
@@ -128,84 +153,136 @@ func DecodeDynamicResearchPlan(value cty.Value) (DynamicResearchPlan, error) {
 		if err != nil {
 			return DynamicResearchPlan{}, fmt.Errorf("decode dynamic research tasks: %w", err)
 		}
+		if sensitive {
+			tasks = corespec.MarkSensitive(tasks)
+		}
 		result.Tasks = tasks
 	}
 	return result, nil
 }
 
-func (p DynamicResearchPlan) Resolve(config researchspec.Config) (ResearchPlan, error) {
-	modelProvider, err := p.resolveProvider(config.ModelProvider)
-	if err != nil {
-		return ResearchPlan{}, fmt.Errorf("research model_provider: %w", err)
+func decodeDynamicResearchSnapshot(value cty.Value) (dynamicResearchSnapshot, bool, error) {
+	unmarked, _ := value.UnmarkDeep()
+	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() ||
+		!unmarked.Type().HasAttribute("payload") {
+		return dynamicResearchSnapshot{}, false, fmt.Errorf("dynamic research plan snapshot is invalid")
 	}
-	collectionProvider, err := p.resolveProvider(config.CollectionModelProvider)
-	if err != nil {
-		return ResearchPlan{}, fmt.Errorf("collection model_provider: %w", err)
+	payload := unmarked.GetAttr("payload")
+	if payload.IsNull() || !payload.IsKnown() || !payload.Type().Equals(cty.String) {
+		return dynamicResearchSnapshot{}, false, fmt.Errorf("dynamic research plan payload is invalid")
 	}
-	var qcProvider *provider.Config
-	if config.QC != nil {
-		qcProvider, err = p.resolveProvider(config.QC.ModelProvider)
-		if err != nil {
-			return ResearchPlan{}, fmt.Errorf("qc model_provider: %w", err)
-		}
+	var snapshot dynamicResearchSnapshot
+	if err := json.Unmarshal([]byte(payload.AsString()), &snapshot); err != nil {
+		return dynamicResearchSnapshot{}, false, fmt.Errorf("decode dynamic research plan: %w", err)
 	}
-	var collectionQCProvider *provider.Config
-	if config.CollectionQC != nil {
-		collectionQCProvider, err = p.resolveProvider(config.CollectionQC.ModelProvider)
-		if err != nil {
-			return ResearchPlan{}, fmt.Errorf("collection qc model_provider: %w", err)
-		}
+	if snapshot.Expression == "" {
+		return dynamicResearchSnapshot{}, false, fmt.Errorf("dynamic research plan expression is required")
 	}
-	if err := validateMCPToolFilters(config.Policy.AllowedTools, p.MCPTools, "research allowed_tools"); err != nil {
-		return ResearchPlan{}, err
-	}
-	if err := validateMCPToolFilters(config.Policy.DisallowedTools, p.MCPTools, "research disallowed_tools"); err != nil {
-		return ResearchPlan{}, err
-	}
-	if config.QC != nil {
-		if err := validateNoMCPToolFilters(config.QC.AllowedTools, "qc allowed_tools"); err != nil {
-			return ResearchPlan{}, err
-		}
-		if err := validateNoMCPToolFilters(config.QC.DisallowedTools, "qc disallowed_tools"); err != nil {
-			return ResearchPlan{}, err
-		}
-	}
-	mcpServers, err := resolveMCPServers(config.CollectionMCPToolIDs, config.CollectionMCPResourceIDs, p.MCPTools, p.MCPResources)
-	if err != nil {
-		return ResearchPlan{}, err
-	}
-	return ResearchPlan{
-		Config: config, Provider: modelProvider, CollectionProvider: collectionProvider,
-		QCProvider: qcProvider, CollectionQCProvider: collectionQCProvider,
-		MCPServers: mcpServers, MCPTools: p.MCPTools.Clone(),
-		MCPResources: p.MCPResources.Clone(),
-	}, nil
+	return snapshot, corespec.IsSensitive(value), nil
 }
 
-func (p DynamicResearchPlan) resolveProvider(value cty.Value) (*provider.Config, error) {
-	address, ok, err := referenceAddress(value)
-	if err != nil || !ok {
-		return nil, err
+func FinalizeDynamicResearchSnapshot(value cty.Value, root RootExecutionSnapshot) (cty.Value, error) {
+	snapshot, sensitive, err := decodeDynamicResearchSnapshot(value)
+	if err != nil {
+		return cty.NilVal, err
 	}
-	config, exists := p.Providers[address]
-	if !exists {
-		return nil, fmt.Errorf("provider %q was not planned", address)
+	rootProviders, rootSandboxes, rootHarnesses := rootExecutionTables(root)
+	rootProviderSnapshots, rootProviderSensitive, err := snapshotProviderConfigs(rootProviders, bindingScopeRoot)
+	if err != nil {
+		return cty.NilVal, err
 	}
-	return config, nil
+	providers, providerSensitive, err := mergeProviderSnapshots(snapshot.Providers, rootProviders)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	snapshot.RootProviders = rootProviderSnapshots
+	snapshot.Providers = providers
+	catalog := cloneRootCatalog(root.Catalog)
+	snapshot.RootDefaultsCatalog = &catalog
+	snapshot.RootSandboxes = cloneSandboxSpecs(rootSandboxes)
+	snapshot.RootHarnesses = cloneHarnessSpecs(rootHarnesses)
+	snapshot.Sandboxes = mergeSandboxSpecs(rootSandboxes, snapshot.Sandboxes)
+	snapshot.Harnesses = mergeHarnessSpecs(rootHarnesses, snapshot.Harnesses)
+	sensitive = sensitive || providerSensitive || rootProviderSensitive ||
+		harnessTableSensitive(root.SensitiveHarnesses)
+	plan, err := dynamicResearchPlanFromSnapshot(snapshot, sensitive)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if plan.Tasks != cty.NilVal && !plan.Tasks.Type().Equals(cty.NilType) && plan.Tasks.IsWhollyKnown() {
+		configs, _, decodeErr := researchspec.DecodeDynamicTasks(plan.Tasks)
+		if decodeErr != nil {
+			return cty.NilVal, decodeErr
+		}
+		for index, configValue := range configs {
+			if _, resolveErr := plan.Resolve(configValue); resolveErr != nil {
+				return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, resolveErr)
+			}
+		}
+	}
+	for index, projection := range snapshot.ReviseTriageProjections {
+		if projection == nil {
+			continue
+		}
+		if _, resolveErr := resolveReviseTriageProjection(
+			projection, catalog, plan.Providers, plan.RootProviders, plan.ModuleScope,
+		); resolveErr != nil {
+			return cty.NilVal, fmt.Errorf("dynamic research task %d: %w", index, resolveErr)
+		}
+	}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		return cty.NilVal, fmt.Errorf("encode dynamic research plan: %w", err)
+	}
+	payload := cty.StringVal(string(encoded))
+	if sensitive {
+		payload = corespec.MarkSensitive(payload)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"model":   cty.StringVal("<dynamic>"),
+		"payload": payload,
+	}), nil
+}
+
+func (p DynamicResearchPlan) Resolve(configValue researchspec.Config) (ResearchPlan, error) {
+	if err := validateMCPToolFilters(configValue.Policy.AllowedTools, p.MCPTools, "research allowed_tools"); err != nil {
+		return ResearchPlan{}, err
+	}
+	if err := validateMCPToolFilters(configValue.Policy.DisallowedTools, p.MCPTools, "research disallowed_tools"); err != nil {
+		return ResearchPlan{}, err
+	}
+	if configValue.QC != nil {
+		if err := validateNoMCPToolFilters(configValue.QC.AllowedTools, "qc allowed_tools"); err != nil {
+			return ResearchPlan{}, err
+		}
+		if err := validateNoMCPToolFilters(configValue.QC.DisallowedTools, "qc disallowed_tools"); err != nil {
+			return ResearchPlan{}, err
+		}
+	}
+	mcpServers, err := resolveMCPServers(configValue.CollectionMCPToolIDs, configValue.CollectionMCPResourceIDs, p.MCPTools, p.MCPResources)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+	resolved, err := resolveResearchExecution(
+		p.RootDefaultsCatalog, p.ModuleScope, p.Providers, p.RootProviders,
+		p.Sandboxes, p.RootSandboxes, p.Harnesses, p.RootHarnesses, configValue,
+	)
+	if err != nil {
+		return ResearchPlan{}, err
+	}
+	resolved.Providers = p.Providers
+	resolved.RootProviders = p.RootProviders
+	resolved.RootSandboxes = p.RootSandboxes
+	resolved.RootHarnesses = p.RootHarnesses
+	resolved.MCPServers = mcpServers
+	resolved.MCPTools = p.MCPTools.Clone()
+	resolved.MCPResources = p.MCPResources.Clone()
+	return resolved, nil
 }
 
 func snapshotAllProviders(planning golden.Config) (map[string]*providerSnapshot, bool, error) {
-	result := make(map[string]*providerSnapshot)
-	sensitive := false
-	for _, block := range golden.Blocks[*provider.ModelProviderBlock](planning) {
-		snapshot, blockSensitive, err := snapshotProviderConfig(block.ProviderConfig())
-		if err != nil {
-			return nil, false, err
-		}
-		result[block.Address()] = snapshot
-		sensitive = sensitive || blockSensitive
-	}
-	return result, sensitive, nil
+	providers, _, sensitive, err := snapshotProviderTable(planning)
+	return providers, sensitive, err
 }
 
 func restoreProviders(snapshots map[string]*providerSnapshot) map[string]*provider.Config {
