@@ -217,6 +217,21 @@ func importedPackagePaths(source string) ([]string, error) {
 	return paths, nil
 }
 
+func hasExternalImports(source string) (bool, error) {
+	paths, err := importedPackagePaths(source)
+	if err != nil {
+		return false, err
+	}
+	for _, path := range paths {
+		imported, importErr := build.Default.Import(path, "", build.FindOnly)
+		if importErr == nil && imported.Goroot {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func dependencyDeclared(importPath string, dependencies []string) bool {
 	for _, dependency := range dependencies {
 		module := dependency

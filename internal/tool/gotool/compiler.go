@@ -131,7 +131,7 @@ func moduleFile() string {
 }
 
 func declareDependencies(ctx context.Context, directory, source string, dependencies []string) error {
-	imports, err := importedPackagePaths(source)
+	externalImports, err := hasExternalImports(source)
 	if err != nil {
 		return err
 	}
@@ -139,7 +139,7 @@ func declareDependencies(ctx context.Context, directory, source string, dependen
 		if err := validateDependencySelector(dependency); err != nil {
 			return err
 		}
-		if !dependencyUsed(dependency, imports) {
+		if !externalImports {
 			continue
 		}
 		command := exec.CommandContext(ctx, "go", "get", dependency)
@@ -161,22 +161,6 @@ func validateDependencySelector(dependency string) error {
 		return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
 	}
 	return nil
-}
-
-func dependencyUsed(dependency string, imports []string) bool {
-	modulePath := dependency
-	if at := strings.LastIndexByte(modulePath, '@'); at >= 0 {
-		modulePath = modulePath[:at]
-	}
-	if modulePath == "" {
-		return false
-	}
-	for _, importPath := range imports {
-		if importPath == modulePath || strings.HasPrefix(importPath, modulePath+"/") {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *Compiler) Close() error {

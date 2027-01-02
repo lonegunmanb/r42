@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -257,6 +258,66 @@ func TestCompilerPinnedUnusedDependencyDoesNotRequireModuleCache(t *testing.T) {
 	assert.JSONEq(t, `{"message":"done"}`, string(*response.Output))
 }
 
+func TestCompilerResolvesTransitiveDependencyVersionOverrideFromFileProxy(t *testing.T) {
+	const source = `import (
+    "context"
+    "example.com/a"
+)
+
+type Input struct{}
+type Output string
+
+func Invoke(context.Context, Input) (ToolResponse[Output], error) {
+    output := Output(a.Value())
+    return ToolResponse[Output]{Accepted: true, Output: &output}, nil
+}`
+
+	proxyURL := newFileModuleProxyVersions(t, map[string]map[string]proxyModuleVersion{
+		"example.com/a": {
+			"v1.0.0": {
+				goMod: "module example.com/a\n\ngo 1.21\n\nrequire example.com/b v1.0.0\n",
+				files: map[string]string{
+					"a.go": "package a\n\nimport \"example.com/b\"\n\nfunc Value() string { return b.Version() }\n",
+				},
+			},
+		},
+		"example.com/b": {
+			"v1.0.0": {
+				files: map[string]string{
+					"b.go": "package b\n\nfunc Version() string { return \"b-v1.0.0\" }\n",
+				},
+			},
+			"v1.1.0": {
+				files: map[string]string{
+					"b.go": "package b\n\nfunc Version() string { return \"b-v1.1.0\" }\n",
+				},
+			},
+		},
+	})
+	t.Setenv("GOPROXY", proxyURL)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GOTOOLCHAIN", "local")
+
+	dependencies := []string{"example.com/a@v1.0.0", "example.com/b@v1.1.0"}
+	analysis, err := AnalyzeWithDependencies(source, dependencies)
+	require.NoError(t, err)
+	assert.True(t, analysis.OutputType.Equals(cty.String))
+
+	compiler, err := NewCompiler()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compiler.Close() })
+
+	program, err := compiler.Compile(t.Context(), source, dependencies...)
+	require.NoError(t, err)
+	response, err := program.Invoke(t.Context(), json.RawMessage(`{}`), t.TempDir())
+	require.NoError(t, err)
+	require.NotNil(t, response.Output)
+	var output string
+	require.NoError(t, json.Unmarshal(*response.Output, &output))
+	assert.Equal(t, "b-v1.1.0", output)
+}
+
 func TestCompilerRejectsInvalidDependencySelector(t *testing.T) {
 	t.Parallel()
 	compiler, err := NewCompiler()
@@ -324,6 +385,52 @@ func newFileModuleProxy(t *testing.T, modulePath, version string, files map[stri
 	require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".mod"), goMod, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".zip"), archive.Bytes(), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(moduleDir, "@latest"), info, 0o600))
+	return fileProxyURL(proxyDir)
+}
+
+type proxyModuleVersion struct {
+	goMod string
+	files map[string]string
+}
+
+func newFileModuleProxyVersions(t *testing.T, modules map[string]map[string]proxyModuleVersion) string {
+	t.Helper()
+	proxyDir := t.TempDir()
+	for modulePath, versions := range modules {
+		moduleDir := filepath.Join(proxyDir, filepath.FromSlash(modulePath))
+		versionDir := filepath.Join(moduleDir, "@v")
+		require.NoError(t, os.MkdirAll(versionDir, 0o755))
+		var listEntries strings.Builder
+		latestVersion := ""
+		var latestInfo []byte
+		for version, module := range versions {
+			goMod := module.goMod
+			if goMod == "" {
+				goMod = "module " + modulePath + "\n\ngo 1.21\n"
+			}
+			var archive bytes.Buffer
+			writer := zip.NewWriter(&archive)
+			prefix := modulePath + "@" + version + "/"
+			writeZipEntry(t, writer, prefix+"go.mod", []byte(goMod))
+			for name, content := range module.files {
+				writeZipEntry(t, writer, prefix+name, []byte(content))
+			}
+			require.NoError(t, writer.Close())
+			info := []byte(`{"Version":"` + version + `","Time":"2024-01-01T00:00:00Z"}`)
+			require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".info"), info, 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".mod"), []byte(goMod), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".zip"), archive.Bytes(), 0o600))
+			listEntries.WriteString(version + "\n")
+			if version > latestVersion {
+				latestVersion = version
+				latestInfo = info
+			}
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(versionDir, "list"), []byte(listEntries.String()), 0o600))
+		if latestVersion != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(moduleDir, "@latest"), latestInfo, 0o600))
+		}
+	}
 	return fileProxyURL(proxyDir)
 }
 
