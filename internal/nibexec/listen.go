@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lonegunmanb/r42/internal/nibexec/research"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
@@ -51,7 +52,25 @@ func Run(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	defer cleanup()
-	return serveGRPC(ctx, newGRPCServer(NewServer()), listener)
+	return serveGRPC(ctx, newGRPCServer(NewServerWithOptions(ServerOptions{})), listener)
+}
+
+// ServerOptions configures optional dependencies of the nib-executor server.
+type ServerOptions struct {
+	SessionOpener research.SessionOpener
+}
+
+// NewServerWithOptions returns a Server with the default r42.research.v1
+// executor registered. A nil SessionOpener falls back to the production
+// container/AutoMTLS session opener.
+func NewServerWithOptions(opts ServerOptions) *Server {
+	server := NewServer()
+	opener := opts.SessionOpener
+	if opener == nil {
+		opener = research.NewContainerSessionOpener()
+	}
+	_ = server.RegisterExecutor(research.ExecutorResearchV1, research.NewResearchExecutor(opener))
+	return server
 }
 
 func parseEndpoint(endpoint string) (string, string, error) {
