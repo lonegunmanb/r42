@@ -17,7 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/nibexec/research"
+	"github.com/lonegunmanb/r42/internal/nibexec/tools"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
@@ -69,7 +71,11 @@ func NewServerWithOptions(opts ServerOptions) *Server {
 	if opener == nil {
 		opener = research.NewContainerSessionOpener()
 	}
-	_ = server.RegisterExecutor(research.ExecutorResearchV1, research.NewResearchExecutor(opener))
+	executor := research.NewResearchExecutor(opener)
+	executor.ToolsFactory = func(_ modulespec.ResearchPlan) (research.PhaseToolRegistry, func() error) {
+		return tools.NewTaskToolRegistry(nil)
+	}
+	_ = server.RegisterExecutor(research.ExecutorResearchV1, executor)
 	return server
 }
 

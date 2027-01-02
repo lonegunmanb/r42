@@ -173,6 +173,11 @@ type PhaseToolRegistry interface {
 	ToolsForPhase(ctx context.Context, phase string, plan modulespec.ResearchPlan, workDir string) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, error)
 }
 
+// PhaseToolRegistryFactory constructs a fresh phase tool registry for one
+// task execution and returns its cleanup handle. The cleanup runs when the
+// task exits, releasing task-scoped resources such as compiler temp dirs.
+type PhaseToolRegistryFactory func(plan modulespec.ResearchPlan) (PhaseToolRegistry, func() error)
+
 // FinalQCHook consumes the Final QC phase outcome and returns the authoritative
 // pass/revise verdict plus optional feedback. The default implementation passes
 // through the outcome's verdict.
@@ -227,10 +232,11 @@ func (PassThroughFinalQCHook) AfterFinalQC(_ context.Context, _ modulespec.Resea
 // ResearchExecutor drives one r42.research.v1 task through the four-phase
 // ResearchPhaseGateActor using nib/session.RunGenericPhase.
 type ResearchExecutor struct {
-	Opener  SessionOpener
-	Tools   PhaseToolRegistry
-	FinalQC FinalQCHook
-	Now     func() time.Time
+	Opener       SessionOpener
+	Tools        PhaseToolRegistry
+	ToolsFactory PhaseToolRegistryFactory
+	FinalQC      FinalQCHook
+	Now          func() time.Time
 }
 
 type phaseHandoffState struct {
@@ -304,6 +310,15 @@ func (e *ResearchExecutor) Execute(ctx context.Context, req *taskapi.ExecutionRe
 	}
 
 	tools := e.Tools
+	if e.ToolsFactory != nil {
+		factoryTools, cleanup := e.ToolsFactory(plan)
+		if cleanup != nil {
+			defer func() { _ = cleanup() }()
+		}
+		if factoryTools != nil {
+			tools = factoryTools
+		}
+	}
 	if tools == nil {
 		tools = NoopPhaseToolRegistry{}
 	}
