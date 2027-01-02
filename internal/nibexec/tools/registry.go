@@ -9,7 +9,10 @@ import (
 	"strings"
 	"sync"
 
+	artifactpkg "github.com/lonegunmanb/r42/internal/artifact"
+	"github.com/lonegunmanb/r42/internal/collection"
 	"github.com/lonegunmanb/r42/internal/config"
+	"github.com/lonegunmanb/r42/internal/evidence"
 	"github.com/lonegunmanb/r42/internal/mcp"
 	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/nibexec/research"
@@ -60,6 +63,7 @@ type TaskToolRegistry struct {
 	compiler       *gotool.Compiler
 	compilerErr    error
 	providers      []ProtocolToolProvider
+	protocol       *protocolProvider
 	documentRunner documentRunner
 	starlarkRunner starlarkRunner
 	externalStderr io.Writer
@@ -106,10 +110,12 @@ func secretMapValues(secrets map[string]string) []string {
 }
 
 func newTaskToolRegistry(secrets map[string]string, redactionValues []string, providers ...ProtocolToolProvider) (research.PhaseToolRegistry, func() error) {
+	protocol := newProtocolProvider()
 	registry := &TaskToolRegistry{
 		redactor:       redact.NewStrict(redactionValues),
 		secrets:        maps.Clone(secrets),
-		providers:      slices.Clone(providers),
+		providers:      append(slices.Clone(providers), protocol),
+		protocol:       protocol,
 		documentRunner: document.NewRunner(),
 		starlarkRunner: starlarktool.NewRunner(),
 		externalStderr: io.Discard,
@@ -165,6 +171,58 @@ func (r *TaskToolRegistry) RegisterToolDefinitions(definitions map[string]intern
 	}
 }
 
+// SetArtifactRegistry injects the run-scoped artifact registry used by the
+// task's Collection and QC projection tools.
+func (r *TaskToolRegistry) SetArtifactRegistry(registry *artifactpkg.Registry) {
+	if r == nil || r.protocol == nil {
+		return
+	}
+	r.protocol.setArtifactRegistry(registry)
+}
+
+// AuthorizeArtifact adds one opaque artifact ID to this task's whitelist.
+func (r *TaskToolRegistry) AuthorizeArtifact(id string) {
+	if r == nil || r.protocol == nil {
+		return
+	}
+	r.protocol.authorize(id)
+}
+
+// CollectionContext returns the task-scoped Collection protocol context for
+// workspace, creating it lazily with default settings.
+func (r *TaskToolRegistry) CollectionContext(workspace string) *collection.Context {
+	if r == nil || r.protocol == nil {
+		return nil
+	}
+	return r.protocol.ensureCollectionContext(workspace, modulespec.ResearchPlan{})
+}
+
+// QuoteRegistry returns the task-scoped trusted quote registry.
+func (r *TaskToolRegistry) QuoteRegistry() *evidence.QuoteRegistry {
+	if r == nil || r.protocol == nil {
+		return nil
+	}
+	return r.protocol.quotes
+}
+
+// SetQCLedgerSubmitter injects the final QC ledger submitter seam supplied by
+// slice 020.
+func (r *TaskToolRegistry) SetQCLedgerSubmitter(submitter QCLedgerSubmitter) {
+	if r == nil || r.protocol == nil {
+		return
+	}
+	r.protocol.setQCLedgerSubmitter(submitter)
+}
+
+// CollectionPreToolUseHook returns the Collection acquisition hook for
+// non-host tools in the task workspace.
+func (r *TaskToolRegistry) CollectionPreToolUseHook(workspace string) runtime.PreToolUseHook {
+	if r == nil || r.protocol == nil {
+		return PreToolUseHook(nil)
+	}
+	return PreToolUseHook(r.protocol.ensureCollectionContext(workspace, modulespec.ResearchPlan{}))
+}
+
 // ToolsForPhase returns the phase-specific host tools and handlers. Every
 // handler is wrapped with the task's RedactingToolHandler.
 func (r *TaskToolRegistry) ToolsForPhase(
@@ -181,6 +239,10 @@ func (r *TaskToolRegistry) ToolsForPhase(
 	}
 	normalized := normalizePhase(phase)
 	quota := r.quotaForPhase(plan, normalized)
+	var collectionContext *collection.Context
+	if normalized == research.PhaseCollection && r.protocol != nil {
+		collectionContext = r.protocol.ensureCollectionContext(workDir, plan)
+	}
 	var specs []runtime.HostToolSpec
 	handlers := make(map[string]runtime.ToolHandler)
 	add := func(spec runtime.HostToolSpec, handler runtime.ToolHandler) error {
@@ -245,6 +307,9 @@ func (r *TaskToolRegistry) ToolsForPhase(
 			if err != nil {
 				return nil, nil, err
 			}
+			if collectionContext != nil {
+				handler = WrapCollectionAcquisitionTools(map[string]runtime.ToolHandler{definition.ID: handler}, collectionContext)[definition.ID]
+			}
 			if err := add(spec, handler); err != nil {
 				return nil, nil, err
 			}
@@ -255,6 +320,9 @@ func (r *TaskToolRegistry) ToolsForPhase(
 			spec, handler, err := newExternalToolAdapter(definition, r.secrets, workDir, r.externalStderr, r.redactor, quota)
 			if err != nil {
 				return nil, nil, err
+			}
+			if collectionContext != nil {
+				handler = WrapCollectionAcquisitionTools(map[string]runtime.ToolHandler{definition.ID: handler}, collectionContext)[definition.ID]
 			}
 			if err := add(spec, handler); err != nil {
 				return nil, nil, err
@@ -287,8 +355,13 @@ func (r *TaskToolRegistry) ToolsForPhase(
 // ToolMetadata classifies registry-supplied host tools for TurnGate admission.
 func (r *TaskToolRegistry) ToolMetadata(phase, toolName string) research.PhaseToolMetadata {
 	name := strings.TrimSpace(toolName)
-	if name == documentToolName {
+	switch name {
+	case documentToolName, toolListArtifacts, toolListArtifactFiles, toolReadArtifact,
+		toolSearchArtifact, toolSearchArtifacts, toolReadArtifactJSONSchema, toolQueryArtifactJSON,
+		toolQCExpandQuote, collection.ReadInformationNeedsToolName:
 		return research.PhaseToolMetadata{Role: research.PhaseToolRoleReadOnly, QuotaKey: name}
+	case toolCollectionQCVerdict, toolSubmitFinalQC:
+		return research.PhaseToolMetadata{Role: research.PhaseToolRoleTerminal, Terminal: true, QuotaKey: name}
 	}
 	return research.PhaseToolMetadata{Role: research.PhaseToolRoleBusiness, QuotaKey: name}
 }
