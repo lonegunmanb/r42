@@ -54,3 +54,15 @@ func TestWrapClosedWorldOpener_BlocksCaseInsensitiveAndDelegates(t *testing.T) {
 	assert.True(t, allowed.Allow)
 	assert.Equal(t, "delegated", allowed.AdditionalContext)
 }
+
+func TestContextGovernor_AppliesSessionLimits(t *testing.T) {
+	t.Parallel()
+
+	inner := &stubOpener{}
+	wrapped := research.NewContextGovernor(inner, 128000, 102400)
+
+	_, err := wrapped.Open(context.Background(), runtime.SessionConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(128000), inner.openedCfg.ContextWindowTokens)
+	assert.Equal(t, int64(102400), inner.openedCfg.AutoCompactTokenLimit)
+}
