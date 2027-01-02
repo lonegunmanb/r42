@@ -95,7 +95,7 @@ func (c *Compiler) Compile(ctx context.Context, source string, dependencies ...s
 		_ = c.removeAll(buildDirectory)
 		return nil, fmt.Errorf("writing inline Go wrapper: %w", err)
 	}
-	if err = runGoGets(ctx, buildDirectory, declaredDependencies); err != nil {
+	if err = declareDependencies(ctx, buildDirectory, source, declaredDependencies); err != nil {
 		_ = c.removeAll(buildDirectory)
 		return nil, err
 	}
@@ -130,14 +130,35 @@ func moduleFile() string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-func runGoGets(ctx context.Context, directory string, dependencies []string) error {
+func declareDependencies(ctx context.Context, directory, source string, dependencies []string) error {
+	externalImports, err := hasExternalImports(source)
+	if err != nil {
+		return err
+	}
 	for _, dependency := range dependencies {
+		if err := validateDependencySelector(dependency); err != nil {
+			return err
+		}
+		if !externalImports {
+			continue
+		}
 		command := exec.CommandContext(ctx, "go", "get", dependency)
 		command.Dir = directory
 		command.Env = append(os.Environ(), "GO111MODULE=on", "GOWORK=off", "GOFLAGS=-mod=mod")
 		if output, err := command.CombinedOutput(); err != nil {
 			return fmt.Errorf("running go get %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
 		}
+	}
+	return nil
+}
+
+func validateDependencySelector(dependency string) error {
+	if dependency == "" || strings.HasPrefix(dependency, "-") || strings.ContainsAny(dependency, " \t\r\n") {
+		return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
+	}
+	modulePath, version, hasVersion := strings.Cut(dependency, "@")
+	if modulePath == "" || (hasVersion && (version == "" || strings.Contains(version, "@"))) {
+		return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
 	}
 	return nil
 }

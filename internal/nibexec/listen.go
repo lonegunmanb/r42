@@ -17,10 +17,14 @@ import (
 	"syscall"
 	"time"
 
+	modulespec "github.com/lonegunmanb/r42/internal/module/spec"
 	"github.com/lonegunmanb/r42/internal/nibexec/research"
+	"github.com/lonegunmanb/r42/internal/nibexec/tools"
+	internalplan "github.com/lonegunmanb/r42/internal/plan"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"google.golang.org/grpc"
 )
 
@@ -52,12 +56,18 @@ func Run(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	defer cleanup()
-	return serveGRPC(ctx, newGRPCServer(NewServerWithOptions(ServerOptions{})), listener)
+	return serveGRPC(ctx, newGRPCServer(NewServerWithOptions(ServerOptions{
+		SecretResolver: defaultSecretResolver(),
+	})), listener)
 }
 
 // ServerOptions configures optional dependencies of the nib-executor server.
+// A nil SecretResolver falls back to the host-backed resolver, which resolves
+// only SecretRefs declared on the assignment from host environment variables
+// authorized by the owner namespace policy.
 type ServerOptions struct {
-	SessionOpener research.SessionOpener
+	SessionOpener  research.SessionOpener
+	SecretResolver nibsecrets.SecretResolver
 }
 
 // NewServerWithOptions returns a Server with the default r42.research.v1
@@ -65,12 +75,32 @@ type ServerOptions struct {
 // container/AutoMTLS session opener.
 func NewServerWithOptions(opts ServerOptions) *Server {
 	server := NewServer()
-	opener := opts.SessionOpener
+	executor := newDefaultResearchExecutor(opts.SessionOpener, opts.SecretResolver)
+	_ = server.RegisterExecutor(research.ExecutorResearchV1, executor)
+	return server
+}
+
+func newDefaultResearchExecutor(opener research.SessionOpener, resolver nibsecrets.SecretResolver) *research.ResearchExecutor {
 	if opener == nil {
 		opener = research.NewContainerSessionOpener()
 	}
-	_ = server.RegisterExecutor(research.ExecutorResearchV1, research.NewResearchExecutor(opener))
-	return server
+	if resolver == nil {
+		resolver = defaultSecretResolver()
+	}
+	executor := research.NewResearchExecutor(opener)
+	executor.SecretResolver = resolver
+	executor.ToolsFactory = func(
+		_ modulespec.ResearchPlan,
+		definitions map[string]internalplan.ToolSpec,
+		resolvedSecrets *nibsecrets.ResolvedSecrets,
+	) (research.PhaseToolRegistry, func() error) {
+		return tools.NewTaskToolRegistryFromResolved(resolvedSecrets, tools.ToolDefinitionSet(definitions))
+	}
+	return executor
+}
+
+func defaultSecretResolver() nibsecrets.SecretResolver {
+	return nibsecrets.NewHostResolver(nibsecrets.HostResolverOptions{})
 }
 
 func parseEndpoint(endpoint string) (string, string, error) {
