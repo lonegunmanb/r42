@@ -2,6 +2,7 @@ package nibexec
 
 import (
 	"context"
+	"slices"
 
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"google.golang.org/grpc/codes"
@@ -29,12 +30,7 @@ func supportedExecutorNames() []string {
 }
 
 func isSupportedExecutor(name string) bool {
-	for _, candidate := range supportedExecutors {
-		if candidate == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(supportedExecutors, name)
 }
 
 // BuildExecutorSchemas returns the ExecutorSchema declarations advertised during Handshake.

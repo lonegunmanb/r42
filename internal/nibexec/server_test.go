@@ -194,7 +194,7 @@ func TestListenEndpointValidation(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
 		_, _, err := listenEndpoint(t.Context(), "unix://"+path)
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "non-socket")
+		require.ErrorContains(t, err, "non-socket")
 		data, readErr := os.ReadFile(path)
 		require.NoError(t, readErr)
 		assert.Equal(t, "keep", string(data))
@@ -290,14 +290,14 @@ func TestServeLoopbackTCPGracefulShutdown(t *testing.T) {
 	}
 }
 
-func TestRunRequiresListenEndpoint(t *testing.T) { //nolint:paralleltest // t.Setenv forbids parallel execution.
+func TestRunRequiresListenEndpoint(t *testing.T) {
 	t.Setenv("NIB_EXECUTOR_ENDPOINT", "")
 	err := Run(t.Context(), []string{"--listen", ""}, io.Discard)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "listen")
 }
 
-func TestRunUsesEndpointFromEnvironment(t *testing.T) { //nolint:paralleltest // t.Setenv forbids parallel execution.
+func TestRunUsesEndpointFromEnvironment(t *testing.T) {
 	t.Setenv("NIB_EXECUTOR_ENDPOINT", "tcp://0.0.0.0:9000")
 	err := Run(t.Context(), nil, io.Discard)
 	require.Error(t, err)
@@ -340,10 +340,10 @@ func TestExecuteHandlerErrorMapping(t *testing.T) {
 func TestRegisterExecutorRejectsInvalidRegistrations(t *testing.T) {
 	t.Parallel()
 	plugin := NewServer()
-	assert.Error(t, plugin.RegisterExecutor("unknown.executor", taskHandlerFunc(func(context.Context, *ExecutionRequest, *EventEmitter) error {
+	require.Error(t, plugin.RegisterExecutor("unknown.executor", taskHandlerFunc(func(context.Context, *ExecutionRequest, *EventEmitter) error {
 		return nil
 	})))
-	assert.Error(t, plugin.RegisterExecutor(ExecutorResearch, nil))
+	require.Error(t, plugin.RegisterExecutor(ExecutorResearch, nil))
 }
 
 func TestNibExecServer_Adversarial(t *testing.T) {
@@ -595,7 +595,7 @@ func TestNibExecServer_Adversarial(t *testing.T) {
 			t.Fatal("interact context was not bound to parent execution context")
 		}
 		_, err = interactStream.Recv()
-		assert.ErrorIs(t, err, io.EOF)
+		require.ErrorIs(t, err, io.EOF)
 		_, err = execStream.Recv()
 		assert.Equal(t, codes.Canceled, status.Code(err))
 	})

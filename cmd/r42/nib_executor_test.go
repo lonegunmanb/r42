@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestRunDispatchesNibExecutorBeforeCLI(t *testing.T) { //nolint:paralleltest // t.Setenv forbids parallel execution.
+func TestRunDispatchesNibExecutorBeforeCLI(t *testing.T) {
 	t.Setenv("NIB_EXECUTOR_ENDPOINT", "")
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
