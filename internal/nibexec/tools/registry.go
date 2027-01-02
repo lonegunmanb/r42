@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +20,7 @@ import (
 	"github.com/lonegunmanb/r42/internal/tool/starlarktool"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/redact"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 // ProtocolToolProvider contributes phase-scoped host tools to a task registry.
@@ -80,14 +80,34 @@ var (
 // returned cleanup when the task exits to release the compiler's temporary
 // directory. Task secrets are never stored on a long-lived process singleton.
 func NewTaskToolRegistry(secrets map[string]string, providers ...ProtocolToolProvider) (research.PhaseToolRegistry, func() error) {
-	secretValues := make([]string, 0, len(secrets))
+	return newTaskToolRegistry(secrets, secretMapValues(secrets), providers...)
+}
+
+// NewTaskToolRegistryFromResolved builds a task-scoped registry from the
+// host-resolved secret capability keyed by authorized SecretRefs. Only
+// harness_env credentials are exposed to MCP servers and external tools;
+// every resolved value, including redact_only entries, is registered with the
+// task redactor.
+func NewTaskToolRegistryFromResolved(resolved *nibsecrets.ResolvedSecrets, providers ...ProtocolToolProvider) (research.PhaseToolRegistry, func() error) {
+	if resolved == nil {
+		resolved = nibsecrets.NewEmpty()
+	}
+	return newTaskToolRegistry(resolved.ValuesForScope(nibsecrets.ScopeHarnessEnv), resolved.RedactionValues(), providers...)
+}
+
+func secretMapValues(secrets map[string]string) []string {
+	values := make([]string, 0, len(secrets))
 	for _, value := range secrets {
 		if value != "" {
-			secretValues = append(secretValues, value)
+			values = append(values, value)
 		}
 	}
+	return values
+}
+
+func newTaskToolRegistry(secrets map[string]string, redactionValues []string, providers ...ProtocolToolProvider) (research.PhaseToolRegistry, func() error) {
 	registry := &TaskToolRegistry{
-		redactor:       redact.NewStrict(secretValues),
+		redactor:       redact.NewStrict(redactionValues),
 		secrets:        maps.Clone(secrets),
 		providers:      slices.Clone(providers),
 		documentRunner: document.NewRunner(),
@@ -337,43 +357,11 @@ func (r *TaskToolRegistry) definitionsForPhase(phase string, plan modulespec.Res
 }
 
 // SessionMCPServers materializes the task's MCP servers for the given phase.
-// It resolves credential references from task-provided secrets first and falls
-// back to the process environment for env-style references.
+// It uses only the task-scoped credentials authorized by the host resolver;
+// missing credentials fail closed and ambient environment variables are never
+// consulted as an implicit credential source.
 func (r *TaskToolRegistry) SessionMCPServers(phase string, plan modulespec.ResearchPlan) ([]runtime.MCPServerConfig, error) {
-	return BuildSessionMCPServers(phase, plan, resolveTaskSecrets(plan, r.secrets))
-}
-
-// resolveTaskSecrets combines explicit task secrets with environment-resolved
-// MCP credential references without mutating the provided map.
-func resolveTaskSecrets(plan modulespec.ResearchPlan, provided map[string]string) map[string]string {
-	resolved := maps.Clone(provided)
-	if resolved == nil {
-		resolved = make(map[string]string)
-	}
-	for _, server := range plan.MCPServers {
-		if server.HTTP != nil && server.HTTP.BearerTokenRef != nil {
-			addEnvSecret(resolved, *server.HTTP.BearerTokenRef)
-		}
-		if server.Stdio != nil {
-			for _, reference := range server.Stdio.EnvRefs {
-				addEnvSecret(resolved, reference)
-			}
-		}
-	}
-	return resolved
-}
-
-func addEnvSecret(resolved map[string]string, reference string) {
-	reference = strings.TrimSpace(reference)
-	if reference == "" {
-		return
-	}
-	if _, exists := resolved[reference]; exists {
-		return
-	}
-	if value, ok := os.LookupEnv(reference); ok && value != "" {
-		resolved[reference] = value
-	}
+	return BuildSessionMCPServers(phase, plan, r.secrets)
 }
 
 // BuildSessionMCPServers materializes credential-bearing MCP server

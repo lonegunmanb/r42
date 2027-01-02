@@ -24,6 +24,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"google.golang.org/grpc"
 )
 
@@ -60,7 +61,8 @@ func Run(ctx context.Context, args []string, stderr io.Writer) error {
 
 // ServerOptions configures optional dependencies of the nib-executor server.
 type ServerOptions struct {
-	SessionOpener research.SessionOpener
+	SessionOpener  research.SessionOpener
+	SecretResolver nibsecrets.SecretResolver
 }
 
 // NewServerWithOptions returns a Server with the default r42.research.v1
@@ -68,22 +70,23 @@ type ServerOptions struct {
 // container/AutoMTLS session opener.
 func NewServerWithOptions(opts ServerOptions) *Server {
 	server := NewServer()
-	executor := newDefaultResearchExecutor(opts.SessionOpener)
+	executor := newDefaultResearchExecutor(opts.SessionOpener, opts.SecretResolver)
 	_ = server.RegisterExecutor(research.ExecutorResearchV1, executor)
 	return server
 }
 
-func newDefaultResearchExecutor(opener research.SessionOpener) *research.ResearchExecutor {
+func newDefaultResearchExecutor(opener research.SessionOpener, resolver nibsecrets.SecretResolver) *research.ResearchExecutor {
 	if opener == nil {
 		opener = research.NewContainerSessionOpener()
 	}
 	executor := research.NewResearchExecutor(opener)
+	executor.SecretResolver = resolver
 	executor.ToolsFactory = func(
 		_ modulespec.ResearchPlan,
 		definitions map[string]internalplan.ToolSpec,
-		secrets map[string]string,
+		resolvedSecrets *nibsecrets.ResolvedSecrets,
 	) (research.PhaseToolRegistry, func() error) {
-		return tools.NewTaskToolRegistry(secrets, tools.ToolDefinitionSet(definitions))
+		return tools.NewTaskToolRegistryFromResolved(resolvedSecrets, tools.ToolDefinitionSet(definitions))
 	}
 	return executor
 }

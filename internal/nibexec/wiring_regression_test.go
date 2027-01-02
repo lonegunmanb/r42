@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -159,11 +160,26 @@ func regressionPlan() modulespec.ResearchPlan {
 
 func defaultExecutorForTest(t *testing.T, opener research.SessionOpener) *research.ResearchExecutor {
 	t.Helper()
-	server := NewServerWithOptions(ServerOptions{SessionOpener: opener})
+	return defaultExecutorForTestWithResolver(t, opener, nil)
+}
+
+func defaultExecutorForTestWithResolver(t *testing.T, opener research.SessionOpener, resolver nibsecrets.SecretResolver) *research.ResearchExecutor {
+	t.Helper()
+	server := NewServerWithOptions(ServerOptions{SessionOpener: opener, SecretResolver: resolver})
 	handler := server.handlers[research.ExecutorResearchV1]
 	executor, ok := handler.(*research.ResearchExecutor)
 	require.True(t, ok, "default factory must register a *research.ResearchExecutor")
 	return executor
+}
+
+func authorizedSecretResolver(values map[string]string, allowedNamespaces ...string) nibsecrets.SecretResolver {
+	return nibsecrets.NewHostResolver(nibsecrets.HostResolverOptions{
+		LookupEnv: func(key string) (string, bool) {
+			value, ok := values[key]
+			return value, ok
+		},
+		Authorizer: nibsecrets.NewNamespacePolicy(nibsecrets.PolicyConfig{AllowedNamespaces: allowedNamespaces}),
+	})
 }
 
 func marshalRegressionPayload(t *testing.T, researchPlan modulespec.ResearchPlan, workspace string, extra map[string]any) json.RawMessage {
@@ -181,14 +197,28 @@ func marshalRegressionPayload(t *testing.T, researchPlan modulespec.ResearchPlan
 	return encoded
 }
 
-func executeRegressionPayload(t *testing.T, executor *research.ResearchExecutor, payload json.RawMessage) {
+func regressionTaskSpec(payload json.RawMessage) model.TaskSpec {
+	return model.TaskSpec{
+		TaskID:   "task-regression",
+		Owner:    model.OwnerRef{Namespace: "r42", Kind: "r42.research", ID: "task-regression"},
+		Executor: research.ExecutorResearchV1,
+		Payload:  payload,
+	}
+}
+
+func executeRegressionSpec(t *testing.T, executor *research.ResearchExecutor, spec model.TaskSpec) error {
 	t.Helper()
 	stream := &captureEventStream{}
 	req := &taskapi.ExecutionRequest{
-		Task: &nibexecutorv1.AssignedTask{TaskId: "task-regression", LeaseId: "lease-regression"},
-		Spec: model.TaskSpec{TaskID: "task-regression", Executor: research.ExecutorResearchV1, Payload: payload},
+		Task: &nibexecutorv1.AssignedTask{TaskId: spec.TaskID, LeaseId: "lease-regression"},
+		Spec: spec,
 	}
-	require.NoError(t, executor.Execute(context.Background(), req, taskapi.NewEventEmitter(stream, nil)))
+	return executor.Execute(context.Background(), req, taskapi.NewEventEmitter(stream, nil))
+}
+
+func executeRegressionPayload(t *testing.T, executor *research.ResearchExecutor, payload json.RawMessage) {
+	t.Helper()
+	require.NoError(t, executeRegressionSpec(t, executor, regressionTaskSpec(payload)))
 }
 
 func hostToolNames(specs []runtime.HostToolSpec) []string {
@@ -244,8 +274,8 @@ func TestDefaultExecutor_TaskScopedToolDefinitions(t *testing.T) {
 func TestDefaultExecutor_CollectionOnlyMCPServers(t *testing.T) {
 	bearerRef := "R42_TEST_MCP_BEARER"
 	stdioRef := "R42_TEST_MCP_KEY"
-	t.Setenv(bearerRef, "http-secret-value")
-	t.Setenv(stdioRef, "stdio-secret-value")
+	t.Setenv(bearerRef, "ambient-http-secret-value")
+	t.Setenv(stdioRef, "ambient-stdio-secret-value")
 
 	researchPlan := regressionPlan()
 	researchPlan.MCPServers = []mcp.Config{
@@ -259,10 +289,18 @@ func TestDefaultExecutor_CollectionOnlyMCPServers(t *testing.T) {
 		},
 	}
 	payload := marshalRegressionPayload(t, researchPlan, t.TempDir(), nil)
+	spec := regressionTaskSpec(payload)
+	spec.SecretRefs = []model.SecretRef{
+		{Name: bearerRef, Source: bearerRef, Scope: model.SecretScopeHarnessEnv},
+		{Name: stdioRef, Source: stdioRef, Scope: model.SecretScopeHarnessEnv},
+	}
 	opener := &captureSessionOpener{}
-	executor := defaultExecutorForTest(t, opener)
+	executor := defaultExecutorForTestWithResolver(t, opener, authorizedSecretResolver(map[string]string{
+		bearerRef: "http-secret-value",
+		stdioRef:  "stdio-secret-value",
+	}, "r42"))
 
-	executeRegressionPayload(t, executor, payload)
+	require.NoError(t, executeRegressionSpec(t, executor, spec))
 
 	collection := opener.config(research.PhaseCollection)
 	require.Len(t, collection.MCPServers, 2)
@@ -303,30 +341,123 @@ func TestDefaultExecutor_MissingDeclaredToolDefinitionErrors(t *testing.T) {
 	assert.Contains(t, err.Error(), `declared tool "`+missingID+`" has no definition`)
 }
 
-func TestDefaultExecutor_MCPServersPreferTaskSecrets(t *testing.T) {
-	bearerRef := "R42_TEST_MCP_TASK_BEARER"
-	t.Setenv(bearerRef, "env-secret-value")
+func TestDefaultExecutor_MCPCredentialsFromAuthorizedSecretRefs(t *testing.T) {
+	bearerRef := "R42_TEST_MCP_AUTH_BEARER"
+	const secretValue = "synthetic-mcp-secret-019a"
+	const ambientValue = "ambient-must-not-be-used-019a"
+	t.Setenv(bearerRef, ambientValue)
 
 	researchPlan := regressionPlan()
 	researchPlan.MCPServers = []mcp.Config{{
-		Name: "task-secret-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+		Name: "authorized-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
 		HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: &bearerRef},
 	}}
-	payload := marshalRegressionPayload(t, researchPlan, t.TempDir(), map[string]any{
-		"secrets": map[string]string{bearerRef: "task-secret-value"},
-	})
-	opener := &captureSessionOpener{}
-	executor := defaultExecutorForTest(t, opener)
+	payload := marshalRegressionPayload(t, researchPlan, t.TempDir(), nil)
+	spec := regressionTaskSpec(payload)
+	spec.SecretRefs = []model.SecretRef{{
+		Name: bearerRef, Source: bearerRef, Scope: model.SecretScopeHarnessEnv,
+	}}
 
-	executeRegressionPayload(t, executor, payload)
+	specJSON, err := json.Marshal(spec)
+	require.NoError(t, err)
+	assigned := &nibexecutorv1.AssignedTask{TaskId: spec.TaskID, LeaseId: "lease-secrets", SpecJson: specJSON}
+	assert.NotContains(t, string(assigned.SpecJson), secretValue, "plaintext credentials must never cross the assignment wire")
+	assert.NotContains(t, string(assigned.SpecJson), ambientValue, "ambient environment values must never cross the assignment wire")
+	assert.Contains(t, string(assigned.SpecJson), bearerRef, "logical SecretRef must remain on the assignment wire")
+
+	var decoded model.TaskSpec
+	require.NoError(t, json.Unmarshal(assigned.SpecJson, &decoded))
+	require.Len(t, decoded.SecretRefs, 1)
+	assert.Equal(t, bearerRef, decoded.SecretRefs[0].Name)
+
+	resolver := authorizedSecretResolver(map[string]string{bearerRef: secretValue}, "r42")
+	opener := &captureSessionOpener{}
+	executor := defaultExecutorForTestWithResolver(t, opener, resolver)
+	require.NoError(t, executeRegressionSpec(t, executor, decoded))
 
 	collection := opener.config(research.PhaseCollection)
 	require.Len(t, collection.MCPServers, 1)
 	require.NotNil(t, collection.MCPServers[0].HTTP)
-	assert.Equal(t, "Bearer task-secret-value", collection.MCPServers[0].HTTP.Headers["Authorization"])
+	assert.Equal(t, "Bearer "+secretValue, collection.MCPServers[0].HTTP.Headers["Authorization"])
+	for _, phase := range []string{research.PhaseCollectionQC, research.PhaseResearch, research.PhaseFinalQC} {
+		assert.Empty(t, opener.config(phase).MCPServers, "phase %s must not receive MCP servers", phase)
+	}
+
+	t.Run("default executor fails closed despite ambient env", func(t *testing.T) {
+		t.Setenv(bearerRef, secretValue)
+		defaultOpener := &captureSessionOpener{}
+		defaultExecutor := defaultExecutorForTest(t, defaultOpener)
+		err := executeRegressionSpec(t, defaultExecutor, decoded)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "task secret resolver is not configured")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, defaultOpener.config(research.PhaseCollection).MCPServers)
+	})
+
+	t.Run("absent ref fails closed despite ambient env", func(t *testing.T) {
+		t.Setenv(bearerRef, secretValue)
+		absentOpener := &captureSessionOpener{}
+		absentExecutor := defaultExecutorForTestWithResolver(t, absentOpener, authorizedSecretResolver(map[string]string{bearerRef: secretValue}, "r42"))
+		err := executeRegressionSpec(t, absentExecutor, regressionTaskSpec(payload))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not set")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, absentOpener.config(research.PhaseCollection).MCPServers)
+	})
+
+	t.Run("unauthorized namespace fails closed despite ambient env", func(t *testing.T) {
+		const foreignRef = "FOREIGN_MCP_BEARER"
+		t.Setenv(foreignRef, secretValue)
+		foreignRefPtr := foreignRef
+		foreignPlan := regressionPlan()
+		foreignPlan.MCPServers = []mcp.Config{{
+			Name: "foreign-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+			HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: &foreignRefPtr},
+		}}
+		foreignPayload := marshalRegressionPayload(t, foreignPlan, t.TempDir(), nil)
+		foreignSpec := regressionTaskSpec(foreignPayload)
+		foreignSpec.SecretRefs = []model.SecretRef{{
+			Name: foreignRef, Source: foreignRef, Scope: model.SecretScopeHarnessEnv,
+		}}
+		foreignOpener := &captureSessionOpener{}
+		foreignExecutor := defaultExecutorForTestWithResolver(t, foreignOpener, authorizedSecretResolver(map[string]string{foreignRef: secretValue}, "r42"))
+		err := executeRegressionSpec(t, foreignExecutor, foreignSpec)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SECRET_OWNER_UNAUTHORIZED")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, foreignOpener.config(research.PhaseCollection).MCPServers)
+	})
+
+	t.Run("unauthorized owner namespace fails closed despite ambient env", func(t *testing.T) {
+		t.Setenv(bearerRef, secretValue)
+		foreignSpec := decoded
+		foreignSpec.Owner.Namespace = "other"
+		foreignOpener := &captureSessionOpener{}
+		foreignExecutor := defaultExecutorForTestWithResolver(t, foreignOpener, authorizedSecretResolver(map[string]string{bearerRef: secretValue}, "r42"))
+		err := executeRegressionSpec(t, foreignExecutor, foreignSpec)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SECRET_OWNER_UNAUTHORIZED")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, foreignOpener.config(research.PhaseCollection).MCPServers)
+	})
+
+	t.Run("non-tool scope fails closed despite ambient env", func(t *testing.T) {
+		t.Setenv(bearerRef, secretValue)
+		redactOnlySpec := regressionTaskSpec(payload)
+		redactOnlySpec.SecretRefs = []model.SecretRef{{
+			Name: bearerRef, Source: bearerRef, Scope: model.SecretScopeRedactOnly,
+		}}
+		redactOnlyOpener := &captureSessionOpener{}
+		redactOnlyExecutor := defaultExecutorForTestWithResolver(t, redactOnlyOpener, authorizedSecretResolver(map[string]string{bearerRef: secretValue}, "r42"))
+		err := executeRegressionSpec(t, redactOnlyExecutor, redactOnlySpec)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not set")
+		assert.NotContains(t, err.Error(), secretValue)
+		assert.Empty(t, redactOnlyOpener.config(research.PhaseCollection).MCPServers)
+	})
 }
 
-func TestResearchTaskPayload_RoundTripsToolDefinitionsAndSecrets(t *testing.T) {
+func TestResearchTaskPayload_RoundTripsToolDefinitionsWithoutSecrets(t *testing.T) {
 	t.Parallel()
 
 	goToolID := "tool_go_roundtrip_00000000-0000-0000-0000-000000000014"
@@ -339,13 +470,21 @@ func TestResearchTaskPayload_RoundTripsToolDefinitionsAndSecrets(t *testing.T) {
 				Description: "Round trip.", Source: regressionGoToolSource,
 			},
 		},
-		Secrets: map[string]string{"ROUNDTRIP_SECRET": "roundtrip-value"},
 	}
 	encoded, err := json.Marshal(original)
 	require.NoError(t, err)
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &raw))
+	assert.NotContains(t, raw, "secrets")
 
 	var decoded research.ResearchTaskPayload
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
 	assert.Equal(t, original.ToolDefinitions, decoded.ToolDefinitions)
-	assert.Equal(t, original.Secrets, decoded.Secrets)
+
+	legacy := []byte(`{"workspace_dir":"/tmp","secrets":{"R42_LEGACY_SECRET":"legacy-plaintext-value"}}`)
+	require.NoError(t, json.Unmarshal(legacy, &decoded))
+	reserialized, err := json.Marshal(decoded)
+	require.NoError(t, err)
+	assert.NotContains(t, string(reserialized), "legacy-plaintext-value")
+	assert.NotContains(t, string(reserialized), `"secrets"`)
 }

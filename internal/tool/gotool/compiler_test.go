@@ -1,15 +1,20 @@
 package gotool
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 func TestCompilerBuildsCachesInvokesAndCleansProgram(t *testing.T) {
@@ -137,6 +142,126 @@ func TestCompilerDoesNotReuseProgramAcrossDependencySets(t *testing.T) {
 	withReversedDependencies, err := compiler.Compile(t.Context(), source, "golang.org/x/text@v0.3.0", "github.com/google/uuid@v1.6.0")
 	require.NoError(t, err)
 	assert.NotEqual(t, withDependencies.Path(), withReversedDependencies.Path())
+}
+
+func TestCompilerBuildsBareModuleDependencyFromOfflineProxy(t *testing.T) {
+	const modulePath = "example.com/r42fixture"
+	const version = "v1.0.0"
+	const source = `import (
+    "context"
+    "example.com/r42fixture"
+)
+
+type Input struct{}
+type Output string
+
+func Invoke(context.Context, Input) (ToolResponse[Output], error) {
+    output := Output(r42fixture.Value())
+    return ToolResponse[Output]{Accepted: true, Output: &output}, nil
+}`
+
+	proxy := newOfflineModuleProxy(t, modulePath, version, "r42fixture", `package r42fixture
+
+func Value() string { return "fixture-output-019a" }
+`)
+	t.Setenv("GOPROXY", proxy.URL)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GOTOOLCHAIN", "local")
+
+	analysis, err := AnalyzeWithDependencies(source, []string{modulePath})
+	require.NoError(t, err)
+	assert.True(t, analysis.OutputType.Equals(cty.String))
+
+	_, err = AnalyzeWithDependencies(source, []string{modulePath + "@latest"})
+	require.NoError(t, err)
+
+	compiler, err := NewCompiler()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compiler.Close() })
+
+	program, err := compiler.Compile(t.Context(), source, modulePath)
+	require.NoError(t, err)
+	response, err := program.Invoke(t.Context(), json.RawMessage(`{}`), t.TempDir())
+	require.NoError(t, err)
+	require.NotNil(t, response.Output)
+	var output string
+	require.NoError(t, json.Unmarshal(*response.Output, &output))
+	assert.Equal(t, "fixture-output-019a", output)
+}
+
+func TestCompilerPinnedUnusedDependencyDoesNotRequireModuleCache(t *testing.T) {
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+
+	source := readFixture(t, "decision.go.txt")
+	_, err := AnalyzeWithDependencies(source, []string{"example.com/unused@v1.0.0"})
+	require.NoError(t, err)
+
+	compiler, err := NewCompiler()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compiler.Close() })
+
+	program, err := compiler.Compile(t.Context(), source, "example.com/unused@v1.0.0")
+	require.NoError(t, err)
+	response, err := program.Invoke(t.Context(), json.RawMessage(`{"action":"accept"}`), t.TempDir())
+	require.NoError(t, err)
+	assert.True(t, response.Accepted)
+	require.NotNil(t, response.Output)
+	assert.JSONEq(t, `{"message":"done"}`, string(*response.Output))
+}
+
+func TestCompilerRejectsInvalidDependencySelector(t *testing.T) {
+	t.Parallel()
+	compiler, err := NewCompiler()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compiler.Close() })
+
+	_, err = compiler.Compile(t.Context(), readFixture(t, "decision.go.txt"), "-u")
+	require.Error(t, err)
+	assert.ErrorContains(t, err, `invalid Go module dependency "-u"`)
+}
+
+func newOfflineModuleProxy(t *testing.T, modulePath, version, packageName, packageSource string) *httptest.Server {
+	t.Helper()
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	prefix := modulePath + "@" + version + "/"
+	goMod := []byte("module " + modulePath + "\n\ngo 1.21\n")
+	writeZipEntry(t, writer, prefix+"go.mod", goMod)
+	writeZipEntry(t, writer, prefix+packageName+".go", []byte(packageSource))
+	require.NoError(t, writer.Close())
+
+	info := []byte(`{"Version":"` + version + `","Time":"2024-01-01T00:00:00Z"}`)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/"+modulePath+"/@latest", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(info)
+	})
+	mux.HandleFunc("/"+modulePath+"/@v/list", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(version + "\n"))
+	})
+	mux.HandleFunc("/"+modulePath+"/@v/"+version+".info", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(info)
+	})
+	mux.HandleFunc("/"+modulePath+"/@v/"+version+".mod", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(goMod)
+	})
+	mux.HandleFunc("/"+modulePath+"/@v/"+version+".zip", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(archive.Bytes())
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func writeZipEntry(t *testing.T, writer *zip.Writer, name string, content []byte) {
+	t.Helper()
+	entry, err := writer.Create(name)
+	require.NoError(t, err)
+	_, err = entry.Write(content)
+	require.NoError(t, err)
 }
 
 func TestProgramInvokeUsesWorkingDirectory(t *testing.T) {

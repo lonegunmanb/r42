@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -132,14 +133,36 @@ func moduleFile() string {
 
 func declareDependencies(ctx context.Context, directory string, dependencies []string) error {
 	for _, dependency := range dependencies {
-		command := exec.CommandContext(ctx, "go", "mod", "edit", "-require="+dependency)
+		if strings.HasPrefix(dependency, "-") || strings.ContainsAny(dependency, " \t\r\n") {
+			return fmt.Errorf("invalid Go module dependency %q for inline Go tool", dependency)
+		}
+		if isPinnedModuleDependency(dependency) {
+			command := exec.CommandContext(ctx, "go", "mod", "edit", "-require="+dependency)
+			command.Dir = directory
+			command.Env = append(os.Environ(), "GO111MODULE=on", "GOWORK=off", "GOFLAGS=-mod=mod")
+			if output, err := command.CombinedOutput(); err != nil {
+				return fmt.Errorf("declaring Go module dependency %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
+			}
+			continue
+		}
+		command := exec.CommandContext(ctx, "go", "get", dependency)
 		command.Dir = directory
 		command.Env = append(os.Environ(), "GO111MODULE=on", "GOWORK=off", "GOFLAGS=-mod=mod")
 		if output, err := command.CombinedOutput(); err != nil {
-			return fmt.Errorf("declaring Go module dependency %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
+			return fmt.Errorf("running go get %q for inline Go tool: %w: %s", dependency, err, strings.TrimSpace(string(output)))
 		}
 	}
 	return nil
+}
+
+var pinnedModuleVersionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+incompatible)?$`)
+
+func isPinnedModuleDependency(dependency string) bool {
+	modulePath, version, found := strings.Cut(dependency, "@")
+	if !found || modulePath == "" || strings.Contains(modulePath, "@") {
+		return false
+	}
+	return pinnedModuleVersionPattern.MatchString(version)
 }
 
 func (c *Compiler) Close() error {

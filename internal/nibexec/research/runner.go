@@ -28,6 +28,7 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/lonegunmanb/sofa/nib/turnrt"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -47,7 +48,6 @@ type ResearchTaskPayload struct {
 	ResumeFromPhase string                           `json:"resume_from_phase,omitempty"`
 	PluginLock      *nibharness.PluginLockFile       `json:"plugins_lock,omitempty"`
 	ToolDefinitions map[string]internalplan.ToolSpec `json:"tool_definitions,omitempty"`
-	Secrets         map[string]string                `json:"secrets,omitempty"`
 }
 
 type encodedResearchPlan struct {
@@ -70,14 +70,12 @@ func (p ResearchTaskPayload) MarshalJSON() ([]byte, error) {
 		ResumeFromPhase      string                           `json:"resume_from_phase,omitempty"`
 		PluginLock           *nibharness.PluginLockFile       `json:"plugins_lock,omitempty"`
 		ToolDefinitions      map[string]internalplan.ToolSpec `json:"tool_definitions,omitempty"`
-		Secrets              map[string]string                `json:"secrets,omitempty"`
 	}{
 		ResearchPlanSnapshot: snapshot,
 		WorkspaceDir:         p.WorkspaceDir,
 		ResumeFromPhase:      p.ResumeFromPhase,
 		PluginLock:           p.PluginLock,
 		ToolDefinitions:      p.ToolDefinitions,
-		Secrets:              p.Secrets,
 	})
 }
 
@@ -89,7 +87,6 @@ func (p *ResearchTaskPayload) UnmarshalJSON(data []byte) error {
 		ResumeFromPhase      string                           `json:"resume_from_phase,omitempty"`
 		PluginLock           *nibharness.PluginLockFile       `json:"plugins_lock,omitempty"`
 		ToolDefinitions      map[string]internalplan.ToolSpec `json:"tool_definitions,omitempty"`
-		Secrets              map[string]string                `json:"secrets,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -98,7 +95,6 @@ func (p *ResearchTaskPayload) UnmarshalJSON(data []byte) error {
 	p.ResumeFromPhase = raw.ResumeFromPhase
 	p.PluginLock = raw.PluginLock
 	p.ToolDefinitions = raw.ToolDefinitions
-	p.Secrets = raw.Secrets
 	switch {
 	case raw.ResearchPlanSnapshot != nil:
 		plan, err := decodeResearchPlanSnapshot(*raw.ResearchPlanSnapshot)
@@ -187,9 +183,10 @@ type PhaseToolRegistry interface {
 // PhaseToolRegistryFactory constructs a fresh phase tool registry for one
 // task execution and returns its cleanup handle. The cleanup runs when the
 // task exits, releasing task-scoped resources such as compiler temp dirs.
-// Declared tool definitions and secrets come from the decoded task payload so
-// no task-scoped state is stored on long-lived singletons.
-type PhaseToolRegistryFactory func(plan modulespec.ResearchPlan, definitions map[string]internalplan.ToolSpec, secrets map[string]string) (PhaseToolRegistry, func() error)
+// Declared tool definitions come from the decoded task payload; resolved
+// credentials come from the task-scoped host resolver keyed by authorized
+// SecretRefs and are never serialized into the task payload.
+type PhaseToolRegistryFactory func(plan modulespec.ResearchPlan, definitions map[string]internalplan.ToolSpec, resolvedSecrets *nibsecrets.ResolvedSecrets) (PhaseToolRegistry, func() error)
 
 // FinalQCHook consumes the Final QC phase outcome and returns the authoritative
 // pass/revise verdict plus optional feedback. The default implementation passes
@@ -252,11 +249,12 @@ func (PassThroughFinalQCHook) AfterFinalQC(_ context.Context, _ modulespec.Resea
 // ResearchExecutor drives one r42.research.v1 task through the four-phase
 // ResearchPhaseGateActor using nib/session.RunGenericPhase.
 type ResearchExecutor struct {
-	Opener       SessionOpener
-	Tools        PhaseToolRegistry
-	ToolsFactory PhaseToolRegistryFactory
-	FinalQC      FinalQCHook
-	Now          func() time.Time
+	Opener         SessionOpener
+	Tools          PhaseToolRegistry
+	ToolsFactory   PhaseToolRegistryFactory
+	SecretResolver nibsecrets.SecretResolver
+	FinalQC        FinalQCHook
+	Now            func() time.Time
 }
 
 type phaseHandoffState struct {
@@ -307,6 +305,19 @@ func (e *ResearchExecutor) Execute(ctx context.Context, req *taskapi.ExecutionRe
 	if err != nil {
 		return err
 	}
+	var resolvedSecrets *nibsecrets.ResolvedSecrets
+	if len(req.Spec.SecretRefs) == 0 {
+		resolvedSecrets = nibsecrets.NewEmpty()
+	} else {
+		if e.SecretResolver == nil {
+			return errors.New("research: task secret resolver is not configured")
+		}
+		resolvedSecrets, err = e.SecretResolver.Resolve(ctx, req.Spec.Owner, req.Spec.SecretRefs)
+		if err != nil {
+			return fmt.Errorf("research: resolve task secrets: %w", err)
+		}
+		defer resolvedSecrets.Clear()
+	}
 	plan := payload.ResearchPlan
 	if plan.Sandbox == nil {
 		fallback := sandbox.ImplicitHostSandboxSpec()
@@ -331,7 +342,7 @@ func (e *ResearchExecutor) Execute(ctx context.Context, req *taskapi.ExecutionRe
 
 	tools := e.Tools
 	if e.ToolsFactory != nil {
-		factoryTools, cleanup := e.ToolsFactory(plan, payload.ToolDefinitions, payload.Secrets)
+		factoryTools, cleanup := e.ToolsFactory(plan, payload.ToolDefinitions, resolvedSecrets)
 		if cleanup != nil {
 			defer func() { _ = cleanup() }()
 		}

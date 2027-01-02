@@ -27,7 +27,9 @@ import (
 	"github.com/lonegunmanb/r42/internal/tool/gotool"
 	"github.com/lonegunmanb/r42/internal/tool/starlarktool"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/redact"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -276,6 +278,97 @@ func TestBuildSessionMCPServers_PhaseIsolation(t *testing.T) {
 	_, err = BuildSessionMCPServers(research.PhaseCollection, plan, map[string]string{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), bearerRef)
+}
+
+func TestTaskToolRegistry_SessionMCPServersIgnoresAmbientEnv(t *testing.T) {
+	bearerRef := "R42_TEST_TOOLS_AMBIENT_MCP"
+	t.Setenv(bearerRef, "ambient-secret-value")
+
+	plan := modulespec.ResearchPlan{MCPServers: []mcp.Config{{
+		Name: "ambient-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+		HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: &bearerRef},
+	}}}
+	registry, cleanup := NewTaskToolRegistry(nil)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+	taskRegistry, ok := registry.(*TaskToolRegistry)
+	require.True(t, ok)
+
+	_, err := taskRegistry.SessionMCPServers(research.PhaseCollection, plan)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not set")
+	assert.NotContains(t, err.Error(), "ambient-secret-value")
+}
+
+func TestNewTaskToolRegistryFromResolved_ScopesCredentialsAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	const harnessRef = "R42_TOOLS_HARNESS_TOKEN"
+	const redactOnlyRef = "R42_TOOLS_REDACT_ONLY"
+	const harnessValue = "harness-secret-value"
+	const redactOnlyValue = "redact-only-secret-value"
+	lookup := map[string]string{
+		harnessRef:    harnessValue,
+		redactOnlyRef: redactOnlyValue,
+	}
+	resolver := nibsecrets.NewHostResolver(nibsecrets.HostResolverOptions{
+		LookupEnv: func(key string) (string, bool) {
+			value, ok := lookup[key]
+			return value, ok
+		},
+	})
+	resolved, err := resolver.Resolve(context.Background(), model.OwnerRef{
+		Namespace: "r42", Kind: "r42.research", ID: "task-tools",
+	}, []model.SecretRef{
+		{Name: harnessRef, Source: harnessRef, Scope: model.SecretScopeHarnessEnv},
+		{Name: redactOnlyRef, Source: redactOnlyRef, Scope: model.SecretScopeRedactOnly},
+	})
+	require.NoError(t, err)
+
+	provider := staticProtocolProvider{
+		specs: []runtime.HostToolSpec{{Name: "leaky"}},
+		handlers: map[string]runtime.ToolHandler{
+			"leaky": func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+				return runtime.ToolOutput{
+					ResultType:       runtime.HostToolResultSuccess,
+					TextResultForLLM: harnessValue + " " + redactOnlyValue,
+				}, nil
+			},
+		},
+	}
+	registry, cleanup := NewTaskToolRegistryFromResolved(resolved, provider)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+	taskRegistry, ok := registry.(*TaskToolRegistry)
+	require.True(t, ok)
+
+	harnessPlan := modulespec.ResearchPlan{MCPServers: []mcp.Config{{
+		Name: "harness-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+		HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: ptrRef(harnessRef)},
+	}}}
+	servers, err := taskRegistry.SessionMCPServers(research.PhaseCollection, harnessPlan)
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
+	require.NotNil(t, servers[0].HTTP)
+	assert.Equal(t, "Bearer "+harnessValue, servers[0].HTTP.Headers["Authorization"])
+
+	redactOnlyPlan := modulespec.ResearchPlan{MCPServers: []mcp.Config{{
+		Name: "redact-only-http", Transport: mcp.TransportHTTP, Tools: []string{"quote"}, Timeout: 5 * time.Second,
+		HTTP: &mcp.HTTPConfig{URL: "https://mcp.example.test/mcp", BearerTokenRef: ptrRef(redactOnlyRef)},
+	}}}
+	_, err = taskRegistry.SessionMCPServers(research.PhaseCollection, redactOnlyPlan)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not set")
+
+	_, handlers, err := taskRegistry.ToolsForPhase(context.Background(), research.PhaseCollectionQC, modulespec.ResearchPlan{}, t.TempDir())
+	require.NoError(t, err)
+	output, err := handlers["leaky"](context.Background(), runtime.ToolInvocation{ToolName: "leaky"})
+	require.NoError(t, err)
+	assert.NotContains(t, output.TextResultForLLM, harnessValue)
+	assert.NotContains(t, output.TextResultForLLM, redactOnlyValue)
+	assert.Contains(t, output.TextResultForLLM, redact.Placeholder)
+}
+
+func ptrRef(value string) *string {
+	return &value
 }
 
 func TestReadDocumentAdapter_RejectsForbiddenFieldsBeforeInvoke(t *testing.T) {
